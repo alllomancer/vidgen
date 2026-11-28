@@ -87,3 +87,15 @@ feed earlier attempts back to the rewriter) led to two changes, approved by the 
   load per try for all steps. `REALISM_CRITIC=qwen2.5-vl-7b` in `/etc/ai-video.env` goes back to the worker's own 7B
   model (`models.critic_local`). Cost: the 32B load and freeing the GPU add roughly 1-2 min per try (the render model
   loads again afterwards); measured in the live check.
+
+## Update: the score decides; comparison only breaks ties (2026-11-28, after live runs)
+
+Two live retry jobs kept a worse try than a middle one (video f3b0a346: try 7 scored 6, the kept try 9 scored 10).
+The comparison answered by position, not by picture: with the order alternating, its answers alternated A, B, A, B.
+And the 32B critic rates so many giveaways clear that "3 per clear, capped at 10" put nearly every try at 10.
+
+- **Points**: the sum of the ten ratings, 0-20 (`points`), and the score is half of it, rounded half up (0-10). No cap
+  below 20, so tries stay apart.
+- **Winner**: fewer points beats the best; the kept attempt is always the lowest-scoring one. On equal points the
+  comparison decides, and only when asked both ways round (best first, then new first) it named the same picture;
+  otherwise `compared: "unsure"` and the earlier try stays.

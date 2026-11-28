@@ -59,23 +59,27 @@ c = rc.compare_text("video", 4)
 assert "first 4 images (A)" in c and "last 4 images (B)" in c and '"more_real"' in c
 assert '"""' not in q + w + c, "the prompt is quoted between lines, never in triple quotes"
 
-# ---- one critic call per attempt: judge, sampled rewrite with the history, compare with the best
+# ---- one critic call per attempt: judge, sampled rewrite with the history, compare with the best both ways round
 steps_seen = []
+compare_answers = ['{"more_real": "B", "why": "skin"}', '{"more_real": "A", "why": "skin"}']  # both say: the new one
 def critic(steps):
     steps_seen.append(steps)
-    return ['{"checks": {"skin": 2, "polish": 1}, "signs": ["waxy skin"]}',
-            '{"prompt": "A candid 8k phone photo of a woman in a cafe, window light"}',
-            '{"more_real": "B", "why": "skin texture"}'][:len(steps)]
+    return (['{"checks": {"skin": 2, "polish": 1}, "signs": ["waxy skin"]}',
+             '{"prompt": "A candid 8k phone photo of a woman in a cafe, window light"}'] + compare_answers)[:len(steps)]
 v = rc._assess("photo", "a woman in a cafe", {"look": "pro"}, ["new.png"], critic, ["best.png"],
                [{"try": 1, "score": 5, "signs": ["x"], "prompt": "p"}])
 st = steps_seen[-1]
-assert [x["images"] for x in st] == [["new.png"], ["new.png"], ["new.png", "best.png"]], st  # 1 earlier try: new first
+assert [x["images"] for x in st] == [["new.png"], ["new.png"], ["best.png", "new.png"], ["new.png", "best.png"]], st
 assert st[0].get("sample") is not True and st[1]["sample"] is True and "{step0}" in st[1]["text"] and "try 1: 5/10" in st[1]["text"]
-assert v == {"score": 4, "checks": dict({k: 0 for k in rc.CHECKS}, skin=2, polish=1), "signs": ["waxy skin"],
-             "prompt": "A candid phone photo of a woman in a cafe, window light", "compared": "A"}, v  # "B" = the best, shown second
-# with an even number of earlier tries the best comes first and "B" means the new attempt
-v = rc._assess("photo", "x", {}, ["new.png"], critic, ["best.png"], [{"try": 1}, {"try": 2}])
-assert steps_seen[-1][2]["images"] == ["best.png", "new.png"] and v["compared"] == "B"
+assert v == {"score": 2, "points": 3, "checks": dict({k: 0 for k in rc.CHECKS}, skin=2, polish=1), "signs": ["waxy skin"],
+             "prompt": "A candid phone photo of a woman in a cafe, window light", "compared": "B"}, v
+# an answer that only follows the position (always "B", always "A") or disagrees is "unsure"
+for answers in (['{"more_real": "B"}', '{"more_real": "B"}'], ['{"more_real": "A"}', '{"more_real": "A"}'],
+                ['{"more_real": "same"}', '{"more_real": "A"}'], ['nope', '{"more_real": "A"}']):
+    compare_answers[:] = answers
+    assert rc._assess("photo", "x", {}, ["new.png"], critic, ["best.png"], [{"try": 1}])["compared"] == "unsure", answers
+compare_answers[:] = ['{"more_real": "A"}', '{"more_real": "B"}']  # both say: the best one
+assert rc._assess("photo", "x", {}, ["new.png"], critic, ["best.png"], [{"try": 1}])["compared"] == "A"
 assert "first image (A) and the second image (B)" in steps_seen[-1][2]["text"]
 # user or model text can't pose as a placeholder
 assert "{step0}" not in rc.judge_text("photo", "a {step0} trick", {}) and "{ step0}" in rc.judge_text("photo", "a {step0} trick", {})
@@ -86,17 +90,18 @@ assert rc._compared('{"more_real": "a"}') == "A" and rc._compared('{"more_real":
 assert rc._compared("dunno") is None and rc._rewritten("dunno") is None
 
 # ---- the score comes from the checks: 3 per clear giveaway, 1 per slight one, up to 10
-assert rc.score_from_checks({}) == 0 and rc.score_from_checks({"skin": 1}) == 1 and rc.score_from_checks({"hands": 2}) == 3
-assert rc.score_from_checks({"skin": 2, "hands": 1, "polish": 2}) == 7
-assert rc.score_from_checks({k: 2 for k in rc.CHECKS}) == 10
-assert rc.score_from_checks({"skin": "2", "hands": True, "face": 7, "text": -1, "light": float("nan")}) == 6
+assert rc.score_from_checks({}) == 0 and rc.score_from_checks({"skin": 1}) == 1 and rc.score_from_checks({"hands": 2}) == 1
+assert rc.points_from_checks({"skin": 2, "hands": 1, "polish": 2}) == 5 and rc.score_from_checks({"skin": 2, "hands": 1, "polish": 2}) == 3
+assert rc.points_from_checks({k: 2 for k in rc.CHECKS}) == 20 and rc.score_from_checks({k: 2 for k in rc.CHECKS}) == 10
+assert rc.points_from_checks({k: 1 for k in rc.CHECKS}) == 10, "no cap below 20: ten slight giveaways aren't 'the worst'"
+assert rc.points_from_checks({"skin": "2", "hands": True, "face": 7, "text": -1, "light": float("nan")}) == 4
 
 # ---- reading answers
 a = rc.clean('Sure! {"checks": {"skin": 2, "light": 1, "colour": 0}, "signs": ["waxy skin", "  too-perfect\\nlight ", '
              '"", 5, "' + "x" * 200 + '", "a", "b", "c"], "prompt": "A hyperrealistic 8k photo of a woman in the rain, '
              'masterpiece, shot on a phone at dusk, wet hair, street light from the left", "options": {"look": "phone"}}',
              "photo")
-assert a["score"] == 4 and a["checks"]["skin"] == 2 and a["checks"]["hands"] == 0, a
+assert a["score"] == 2 and a["points"] == 3 and a["checks"]["skin"] == 2 and a["checks"]["hands"] == 0, a
 assert a["signs"][:2] == ["waxy skin", "too-perfect light"] and len(a["signs"]) == 5 and len(a["signs"][2]) == 80
 assert a["prompt"] == "A photo of a woman in the rain, shot on a phone at dusk, wet hair, street light from the left", a
 assert "options" not in a, "no vidgen settings are suggested"
@@ -106,11 +111,11 @@ assert "prompt" not in rc.clean('{"checks": {"skin": 1}, "prompt": "x"}', "story
 assert "prompt" not in rc.clean('{"checks": {"skin": 1}, "prompt": "8k, masterpiece"}', "photo"), "only buzzwords: none"
 # answers a small model really gives: fenced, with text around, a second object, cut off by the token limit
 fenced = 'Here is my review:\n```json\n{"checks": {"skin": 2, "hands": 1}, "signs": ["waxy skin"]}\n```\nHope it helps {:)}'
-assert rc.clean(fenced, "photo")["score"] == 4
+assert rc.clean(fenced, "photo")["score"] == 2
 cut = '{"checks": {"skin": 2, "polish": 2}, "signs": ["waxy skin", "too smooth"], "prompt": "A candid phone photo of'
 got = rc.clean(cut, "photo")
-assert got["score"] == 6 and got["prompt"] == "A candid phone photo of", got
-assert rc.clean('{"checks": {"skin": 1, "hands": 2', "photo")["score"] == 4, "cut inside checks"
+assert got["score"] == 2 and got["prompt"] == "A candid phone photo of", got
+assert rc.clean('{"checks": {"skin": 1, "hands": 2', "photo")["score"] == 2, "cut inside checks"
 assert rc.clean('{"checks": {"skin": 1}, "signs": ["a", "b"', "photo")["signs"] == ["a", "b"]
 try:
     rc.clean("The image looks quite real, I would say mostly fine.", "photo")
@@ -154,8 +159,8 @@ result = {"photo_1_key": "outputs/m/j/photo_1.png", "photo_2_key": "outputs/m/j/
           "scenes": [{"photo": 1, "text": "in a cafe"}, {"photo": 2, "text": "on a beach"}]}
 out = chk("photos", {"look": "pro", "natural_skin": False}, result, tmp, download, judge, screen=clean_screen)
 assert [len(i) for i, _ in asked] == [1, 1] and "in a cafe" in asked[0][1] and "on a beach" in asked[1][1]
-assert out["score"] == 6 and out["scenes"] == ["better scene 1", "better scene 2"], out
-assert out["photos"] == [{"photo": 1, "score": 4, "signs": ["sign 1"]}, {"photo": 2, "score": 6, "signs": ["sign 2"]}]
+assert out["score"] == 2 and out["scenes"] == ["better scene 1", "better scene 2"], out
+assert out["photos"] == [{"photo": 1, "score": 2, "signs": ["sign 1"]}, {"photo": 2, "score": 2, "signs": ["sign 2"]}]
 assert "options" not in out and out["checked"] == "photos" and out["note"] == rc.NOTE
 
 # ---- check(): a video, frames taken at the spec's moments (real ffmpeg when available)
@@ -170,7 +175,7 @@ if shutil.which("ffmpeg") and shutil.which("ffprobe"):
                    '{"checks": {"background": 2, "polish": 2}, "signs": ["too clean"], "prompt": "a boat, shaky phone video"}', screen=clean_screen)
     assert len(asked[0][0]) == 4 and all(os.path.getsize(p) > 0 for p in asked[0][0])
     assert '"shot": "stream"' in asked[0][1] and "a boat" in asked[0][1]
-    assert out["score"] == 6 and out["signs"] == ["too clean"] and out["prompt"] == "a boat, shaky phone video", out
+    assert out["score"] == 2 and out["signs"] == ["too clean"] and out["prompt"] == "a boat, shaky phone video", out
     assert out["checks"]["background"] == 2 and out["checked"] == "video" and out["note"] == rc.NOTE and "options" not in out
     # variations: each take judged, the worst counts
     store["outputs/m/j/video_2.mp4"] = store["outputs/m/j/video.mp4"]
@@ -231,7 +236,7 @@ assert reads_outputs, "the worker role must be allowed s3:GetObject on outputs/*
 assert "---\na woman in a cafe\n---" in rc.judge_text("photo", "a woman in a cafe", {})
 tq = '```json { "checks": {"skin": 2, "hands": 1}, "signs": ["smooth skin"], "prompt": """A woman reads on a bed,\nwindow light from the left"""} ```'
 got = rc.clean(tq, "photo")
-assert got["score"] == 4 and got["prompt"].startswith("A woman reads on a bed") and "window light" in got["prompt"], got
+assert got["score"] == 2 and got["prompt"].startswith("A woman reads on a bed") and "window light" in got["prompt"], got
 cut_tq = '{"checks": {"skin": 1}, "signs": ["x"], "prompt": """Ja is lying on the bed holding a small book'
 assert rc.clean(cut_tq, "photo")["prompt"] == "Ja is lying on the bed holding a small book"
 

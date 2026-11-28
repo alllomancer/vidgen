@@ -71,8 +71,9 @@ def extract_frames(video, n, workdir, name):
 
 
 # The score comes from these checks, each rated 0 (none), 1 (slight) or 2 (clear) by the model, not from one holistic
-# number (a small vision model asked for "0-10" answers 7 almost every time). One clear giveaway already gives a
-# picture away, so the score adds 3 per clear and 1 per slight one, up to 10.
+# number (a small vision model asked for "0-10" answers 7 almost every time). The points are the sum of the ratings
+# (0-20) and the score is half of that, 0-10. (3 per clear one, capped at 10, sat at 10 on almost every try once the
+# 32B critic rated them, so retries couldn't tell tries apart.)
 CHECKS = {
     "skin": "plastic, waxy or airbrushed skin; no pores or texture",
     "hands": "wrong hands or fingers (count, shape, joints)",
@@ -95,10 +96,14 @@ def _rating(v):
     return 0
 
 
+def points_from_checks(checks):
+    """0-20: the sum of the per-check ratings (2 per clear giveaway, 1 per slight one)."""
+    return sum(_rating((checks or {}).get(k)) for k in CHECKS)
+
+
 def score_from_checks(checks):
-    """0-10 from the per-check ratings: 3 per clear giveaway, 1 per slight one."""
-    ratings = [_rating((checks or {}).get(k)) for k in CHECKS]
-    return min(10, 3 * ratings.count(2) + ratings.count(1))
+    """0-10: half the points, rounded half up (one slight giveaway shows as 1, not 0)."""
+    return (points_from_checks(checks) + 1) // 2
 
 
 # Words that make generators look *more* generated; dropped from a suggested prompt if the model uses them anyway.
@@ -224,7 +229,7 @@ def clean(answer, kind):
         raise
     if isinstance(raw.get("checks"), dict) and any(k in raw["checks"] for k in CHECKS):
         checks = {k: _rating(raw["checks"].get(k)) for k in CHECKS}
-        out = {"score": score_from_checks(checks), "checks": checks}
+        out = {"score": score_from_checks(checks), "points": points_from_checks(checks), "checks": checks}
     else:
         score = raw.get("score")
         if isinstance(score, str) and re.fullmatch(r"\s*\d+(\.\d+)?\s*", score):
@@ -333,10 +338,10 @@ def _assess(kind, prompt, current, images, critic, best, history):
     if kind != "story":
         steps.append({"images": images, "text": rewrite_text(kind, prompt, 0, history), "max_new_tokens": 700,
                       "sample": True, "seed": len(history) + 1})
-    flip = len(history) % 2 == 1  # every other try the new attempt is shown first: no side wins by position
-    if best:
-        first, second = (list(images), list(best)) if flip else (list(best), list(images))
-        steps.append({"images": first + second, "text": compare_text(kind, len(first), len(second)),
+    if best:  # asked both ways round: an answer that only follows the position is not taken
+        steps.append({"images": list(best) + list(images), "text": compare_text(kind, len(best), len(images)),
+                      "max_new_tokens": 120})
+        steps.append({"images": list(images) + list(best), "text": compare_text(kind, len(images), len(best)),
                       "max_new_tokens": 120})
     answers = critic(steps)
     verdict = clean(answers[0], kind)
@@ -346,11 +351,9 @@ def _assess(kind, prompt, current, images, critic, best, history):
         if rewritten:
             verdict["prompt"] = rewritten
     if best:
-        c = _compared(answers[-1])
-        if c in ("A", "B") and flip:  # shown new-first: map back so "B" always means the new attempt is more real
-            c = "B" if c == "A" else "A"
-        if c:
-            verdict["compared"] = c.lower() if c == "SAME" else c
+        one, two = _compared(answers[-2]), _compared(answers[-1])  # best first (B = new), then new first (A = new)
+        new_first = {"A": "B", "B": "A"}.get(two, two)  # in the first order's terms
+        verdict["compared"] = one if one in ("A", "B") and one == new_first else "unsure"
     return verdict
 
 
@@ -434,15 +437,19 @@ def _next_params(job_type, params, best, seed):
     return p
 
 
+def _points(v):
+    return v["points"] if isinstance(v.get("points"), int) else 2 * v["score"]
+
+
 def _better(verdict, best):
-    """Does this attempt beat the best so far? The side-by-side comparison decides; the score only when it says
-    "same" or couldn't be read (two separate scores are noisier than one comparison)."""
+    """Does this attempt beat the best so far? Fewer points (the score shown, unrounded) wins, so the kept attempt is
+    always the lowest-scoring one; on equal points, the side-by-side comparison, when it agreed both ways round."""
     if best is None or best["score"] is None:
         return True
-    c = verdict.get("compared")
-    if c in ("A", "B"):
-        return c == "B"
-    return verdict["score"] < best["score"]
+    mine, theirs = _points(verdict), _points(best["verdict"])
+    if mine != theirs:
+        return mine < theirs
+    return verdict.get("compared") == "B"
 
 
 def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda prefix: None):

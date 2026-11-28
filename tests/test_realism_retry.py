@@ -101,20 +101,24 @@ assert calls[2][1] == [{"try": 1, "score": 6, "signs": ["sign 1"], "prompt": "x"
                        {"try": 2, "score": 4, "signs": ["sign 2"], "prompt": "better 1", "seed": 101, "best": True}], calls[2][1]
 assert "_images" not in out["realism"], "internal picture paths stay out of the result"
 
-# ---- the side-by-side comparison decides; the score only when it says same or nothing
-run, check_one, copy, seeds, runs, copies = fake("photos", [5, 6, 3, 2])
-verdicts = iter([None, "B", "A", "same"])  # try 2 scored worse but looked more real; try 3 better score, lost
+# ---- the score decides, so the kept attempt is always the lowest-scoring one (a comparison that kept saying "B" made
+# a worse try the best, seen live 2026-11-28); the comparison only breaks a tie, and only when it agreed both ways
+run, check_one, copy, seeds, runs, copies = fake("video", [10, 10, 6, 10, 10, 10])
+verdicts = iter([None, "B", "A", "B", "B", "B"])
 def compared(p, res, best=None, history=(), real=check_one):
     v = real(p, res, best, history)
     c = next(verdicts)
     if c:
         v["compared"] = c
     return v
-out = rc.retry("photos", dict(params, realism_retries=4), run, compared, copy, progress.append, seeds)
-assert out["realism_retry"]["best_try"] == 4, out["realism_retry"]  # 2 beat 1 (B), 3 lost (A), 4 same -> 2 < 6
-assert [a.get("compared") for a in out["realism_retry"]["attempts"]] == [None, "B", "A", "same"]
-assert rc._better({"score": 9, "compared": "B"}, {"score": 2}) and not rc._better({"score": 1, "compared": "A"}, {"score": 5})
-assert rc._better({"score": 1, "compared": "same"}, {"score": 5}) and not rc._better({"score": 5}, {"score": 5})
+out = rc.retry("video", {"prompt": "p", "realism_retries": 6}, run, compared, copy, progress.append, seeds)
+assert out["realism_retry"]["best_try"] == 3 and out["realism"]["score"] == 6, out["realism_retry"]
+assert out["video_key"].endswith("attempt_3_video.mp4"), "the kept file is the lowest-scoring try"
+best = {"score": 5, "verdict": {"score": 5, "points": 9}}
+assert rc._better({"score": 4, "points": 8}, best) and not rc._better({"score": 5, "points": 10, "compared": "B"}, best)
+assert rc._better({"score": 5, "points": 9, "compared": "B"}, best), "a tie: an agreeing comparison decides"
+assert not rc._better({"score": 5, "points": 9, "compared": "unsure"}, best) and not rc._better({"score": 5, "points": 9}, best)
+assert rc._better({"score": 3}, {"score": 4, "verdict": {"score": 4}}), "a verdict without points: 2 per score step"
 
 # ---- a render failing on a later try keeps the best so far; on try 1 it fails the job
 run, check_one, copy, seeds, runs, copies = fake("photos", [5, 3, 9])
