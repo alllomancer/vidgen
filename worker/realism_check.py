@@ -255,6 +255,18 @@ def aggregate_photos(per_photo):
             "signs": [first_spelling[s] for s, _ in signs.most_common(MAX_SIGNS)]}
 
 
+def pictures(job_type, result, folder, download):
+    """One render's pictures for the scorer: its photo, or FRAMES frames of its video."""
+    os.makedirs(folder, exist_ok=True)
+    if job_type == "photos":
+        path = os.path.join(folder, "photo_1.png")
+        download(result["photo_1_key"], path)
+        return [path]
+    video = os.path.join(folder, "video.mp4")
+    download(result["video_key"], video)
+    return extract_frames(video, FRAMES["video"], folder, "frame")
+
+
 def current_settings(params, kind):
     out = {k: params.get(k) for k in ("look", "natural_skin", "candid", "grain") if k in params}
     if kind == "video" and params.get("shot"):
@@ -419,15 +431,16 @@ def _check(job_type, params, result, workdir, download, critic, progress, screen
 # ---------------------------------------------------------------- retry until it looks real
 # docs/specs/2026-11-28-realism-retry.md
 
-PATIENCE = 6  # tries in a row without a better score before giving up
+PATIENCE = 6  # without the scorer: tries in a row without a better score before giving up
+ROUND = 3  # renders per round with the scorer: one prompt, several seeds; the scorer picks the one the critic sees
+PATIENCE_ROUNDS = 2  # with the scorer: rounds in a row without a better score
+HISTORY_TOP = 8  # the rewrite sees the best HISTORY_TOP scored tries, worst first and best last (OPRO)
 MAIN_KEY = {"photos": "photo_1_key", "video": "video_key"}
 
 
-def _next_params(job_type, params, best, seed):
-    """The params for the next try: a new seed and the best attempt's suggested prompt (scene); nothing else."""
+def _prompted(job_type, params, best):
+    """The params for the next round: the best attempt's suggested prompt (scene), nothing else changed."""
     p = {k: v for k, v in params.items() if k not in ("realism_check", "realism_retries")}
-    if best is not None or p.get("seed") is None:  # try 1 renders the job as asked (its own seed, if it has one)
-        p["seed"] = seed
     if best is not None:
         v = best["verdict"]
         if job_type == "video" and v.get("prompt"):
@@ -437,79 +450,153 @@ def _next_params(job_type, params, best, seed):
     return p
 
 
+def _next_params(job_type, params, best, seed):
+    """One try's params: the next round's prompt and this seed (try 1 keeps the job's own seed, if it has one)."""
+    p = _prompted(job_type, params, best)
+    if best is not None or p.get("seed") is None:
+        p["seed"] = seed
+    return p
+
+
 def _points(v):
     return v["points"] if isinstance(v.get("points"), int) else 2 * v["score"]
 
 
-def _better(verdict, best):
+def _better(verdict, best, hps=None):
     """Does this attempt beat the best so far? Fewer points (the score shown, unrounded) wins, so the kept attempt is
-    always the lowest-scoring one; on equal points, the side-by-side comparison, when it agreed both ways round."""
+    always the lowest-scoring one; on equal points the scorer (higher = preferred), else the side-by-side comparison
+    when it agreed both ways round."""
     if best is None or best["score"] is None:
         return True
     mine, theirs = _points(verdict), _points(best["verdict"])
     if mine != theirs:
         return mine < theirs
+    if hps is not None and best.get("hps") is not None and hps != best["hps"]:
+        return hps > best["hps"]
     return verdict.get("compared") == "B"
 
 
-def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda prefix: None):
-    """Render, check, and render again from the best attempt's suggestion until the score is 0, PATIENCE tries bring
-    nothing better, or params["realism_retries"] tries are used. run(params) -> result; check_one(params, result,
-    best_images, history) -> verdict (score, or skipped / error; "compared": A/B/same against the best, "_images"); copy(key, name) -> key of a copy named name; seeds() -> a new seed.
-    label(prefix) puts "try n/N · best x/10 · " in front of every progress line of the try. Returns the job result:
-    the best attempt's, with its files as attempt copies, every attempt's main file, and realism / realism_retry.
-    A render that fails, or a cancel / time-out, after a scored try ends the loop and keeps the best so far."""
+def _history(attempts, best):
+    """OPRO-style: the best HISTORY_TOP scored tries, sorted worst first and best last, the best one marked."""
+    scored = [a for a in attempts if isinstance(a.get("score"), int)]
+    top = sorted(scored, key=lambda a: (a.get("points", 2 * a["score"]), a["try"]))[:HISTORY_TOP]
+    return [dict(a, best=(best is not None and a["try"] == best["try"])) for a in reversed(top)]
+
+
+def _used_prompt(job_type, p, result):
+    if job_type == "video":
+        return p.get("prompt")
+    return (p.get("scenes") or [{}])[0].get("prompt") or (result.get("scenes") or [{}])[0].get("text", "")
+
+
+def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda prefix: None, pictures=None,
+          hps=None, screen=None):
+    """Retry until it looks real. Without a scorer (hps None): each try renders the best attempt's suggestion with a
+    new seed and is checked; stops at score 0, PATIENCE tries without a better score, or params["realism_retries"]
+    renders. With a scorer: each round renders one prompt with up to ROUND seeds (the best try's seed kept, the rest
+    new), the content filter screens them, the scorer (HPSv3) picks the round's best, and only that one is checked
+    and gets the next rewrite; stops after PATIENCE_ROUNDS rounds without a better score.
+    run(params) -> result; check_one(params, result, best_images, history) -> verdict; copy(key, name) -> key;
+    seeds() -> a new seed; pictures(result) -> picture paths (scorer); hps(items) -> scores; screen(paths) -> True when
+    sexual. label(prefix) prefixes every progress line. Returns the best attempt's result (its files as attempt
+    copies), every attempt's main file, and realism / realism_retry. A failed render, a cancel or a time-out after a
+    scored try keeps the best so far. docs/specs/2026-11-28-realism-retry.md"""
     tries = int(params["realism_retries"])
-    attempts, files, best, since, stopped = [], {}, None, 0, f"{tries} tries"
-    for n in range(1, tries + 1):
-        head = f"try {n}/{tries}" + (f" · best {best['score']}/10" if best and best["score"] is not None else "")
-        label(head + " · ")
-        progress(head)
-        p = _next_params(job_type, params, best, seeds())
-        try:
-            result = run(p)
-        except Exception as e:  # noqa: BLE001 - keep what earlier tries made
-            if best is None:
-                raise
-            stopped = "cancelled" if type(e).__name__ == "JobCancelled" else f"try {n} failed: {str(e)[:150]}"
+    per_round = ROUND if hps is not None and pictures is not None else 1
+    patience = PATIENCE_ROUNDS if per_round > 1 else PATIENCE
+    attempts, files, best, since, stopped, n = [], {}, None, 0, f"{tries} tries", 0
+    while n < tries:
+        base = _prompted(job_type, params, best)
+        count = min(per_round, tries - n)
+        round_seeds = ([best["seed"]] if best is not None and per_round > 1 else []) + \
+            [None if (n == 0 and k == 0 and base.get("seed") is not None) else seeds() for k in range(count)]
+        round_seeds = round_seeds[:count]
+        made, failed = [], None
+        for seed in round_seeds:
+            n += 1
+            head = f"try {n}/{tries}" + (f" · best {best['score']}/10" if best and best["score"] is not None else "")
+            label(head + " · ")
+            progress(head)
+            p = dict(base, seed=base.get("seed") if seed is None else seed)
+            try:
+                result = run(p)
+            except Exception as e:  # noqa: BLE001 - keep what earlier tries made
+                if best is None and not made:
+                    raise
+                failed = "cancelled" if type(e).__name__ == "JobCancelled" else f"try {n} failed: {str(e)[:150]}"
+                break
+            copies = {k: copy(v, f"attempt_{n}_{os.path.basename(v)}") for k, v in result.items()
+                      if k.endswith("_key") and isinstance(v, str)}
+            if MAIN_KEY[job_type] in copies:
+                files[f"attempt_{n}_key"] = copies[MAIN_KEY[job_type]]
+            attempt = {"try": n, "score": None, "signs": [], "prompt": _used_prompt(job_type, p, result), "seed": p["seed"]}
+            attempts.append(attempt)
+            made.append({"p": p, "result": result, "copies": copies, "attempt": attempt})
+        if failed and not made:
+            stopped = failed
             break
-        copies = {k: copy(v, f"attempt_{n}_{os.path.basename(v)}") for k, v in result.items()
-                  if k.endswith("_key") and isinstance(v, str)}
-        if MAIN_KEY[job_type] in copies:
-            files[f"attempt_{n}_key"] = copies[MAIN_KEY[job_type]]
-        history = [dict(a, best=(best is not None and a["try"] == best["try"])) for a in attempts]
+        # the scorer picks which of the round's renders the critic sees (sexual content is screened out first)
+        pick, scores = 0, None
+        if len(made) > 1:
+            try:
+                pics = [pictures(m["result"]) for m in made]
+                if screen(sum(pics, [])):
+                    stopped = SKIPPED
+                    if best is None:
+                        best = {"score": None, "verdict": {"skipped": SKIPPED, "checked": job_type, "note": NOTE},
+                                "result": dict(made[0]["result"], **made[0]["copies"]), "try": made[0]["attempt"]["try"],
+                                "images": [], "seed": made[0]["p"]["seed"]}
+                    break
+                label(f"try {n}/{tries} · ")
+                scores = hps([{"prompt": m["attempt"]["prompt"] or "", "images": pic} for m, pic in zip(made, pics)])
+                for m, sc in zip(made, scores):
+                    m["attempt"]["hps"] = round(sc, 3)
+                pick = max(range(len(made)), key=lambda k: scores[k])
+            except Exception as e:  # noqa: BLE001 - no scorer this round: the first render is checked
+                if type(e).__name__ == "JobCancelled":
+                    if best is not None:
+                        stopped = "cancelled"
+                        break
+                    raise
+                print(json.dumps({"event": "hps_failed", "error": str(e)[:300]}), flush=True)
+        chosen = made[pick]
+        chosen["attempt"]["picked"] = True
         try:
-            verdict = check_one(p, result, best["images"] if best else None, history)
+            verdict = check_one(chosen["p"], chosen["result"], None, _history(attempts, best))
         except Exception as e:  # noqa: BLE001 - only a cancel / time-out gets here (check() never raises otherwise)
             if best is None or type(e).__name__ != "JobCancelled":
                 raise
             stopped = "cancelled"
             break
-        used = p.get("prompt") if job_type == "video" else ((p.get("scenes") or [{}])[0].get("prompt")
-                                                             or (result.get("scenes") or [{}])[0].get("text", ""))
-        attempt = {"try": n, "score": verdict.get("score"), "signs": verdict.get("signs") or [], "prompt": used,
-                   "seed": p["seed"], **({"compared": verdict["compared"]} if verdict.get("compared") else {})}
-        attempts.append(attempt)
+        a = chosen["attempt"]
+        a.update(score=verdict.get("score"), signs=verdict.get("signs") or [],
+                 **({"points": verdict["points"]} if isinstance(verdict.get("points"), int) else {}))
         images = verdict.pop("_images", None) or []
-        entry = {"score": verdict.get("score"), "verdict": verdict, "result": dict(result, **copies), "try": n,
-                 "images": images}
+        entry = {"score": verdict.get("score"), "verdict": verdict, "try": a["try"], "images": images,
+                 "result": dict(chosen["result"], **chosen["copies"]), "seed": chosen["p"]["seed"],
+                 "hps": a.get("hps")}
         if not isinstance(verdict.get("score"), int):  # skipped (sexual content) or failed: stop, keep what we have
             stopped = verdict.get("skipped") or verdict.get("error") or "the check gave no score"
             if best is None:
                 best = entry
             break
-        if _better(verdict, best):
+        if _better(verdict, best, a.get("hps")):
             best, since = entry, 0
         else:
             since += 1
+        if failed:
+            stopped = failed
+            break
         if best["score"] == 0:
             stopped = "score 0"
             break
-        if since >= PATIENCE:
-            stopped = f"no better score in {PATIENCE} tries"
+        if since >= patience:
+            stopped = (f"no better score in {PATIENCE_ROUNDS} rounds" if per_round > 1
+                       else f"no better score in {PATIENCE} tries")
             break
     label("")
     out = dict(best["result"], **files)
     out["realism"] = best["verdict"]
-    out["realism_retry"] = {"tries": len(attempts), "best_try": best["try"], "stopped": stopped, "attempts": attempts}
+    out["realism_retry"] = {"tries": len(attempts), "best_try": best["try"], "stopped": stopped, "attempts": attempts,
+                            **({"rounds_of": per_round} if per_round > 1 else {})}
     return out

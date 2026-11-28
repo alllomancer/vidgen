@@ -32,6 +32,7 @@ import photos
 import realism
 import realism_check
 import vlm32
+import hps
 
 REGION = os.environ["AWS_REGION"]
 BUCKET = os.environ["BUCKET"]
@@ -222,6 +223,8 @@ def set_status(job_id, status, **extra):
 
 # The AI-look critic: Qwen3-VL-32B in the Krea venv (vlm32.py), or the worker's own Qwen2.5-VL-7B.
 REALISM_CRITIC = os.environ.get("REALISM_CRITIC", "qwen3-vl-32b")
+# The scorer that picks the best of each retry round (HPSv3, hps.py); "none" checks every render instead.
+REALISM_SCORER = os.environ.get("REALISM_SCORER", "hpsv3")
 PROGRESS_PREFIX = [""]  # "try 4/25 · best 3/10 · " while retrying until it looks real
 
 
@@ -1418,10 +1421,15 @@ def process(job_id, receipt):
                 new = f"outputs/{job['client']}/{job_id}/{name}"
                 s3.copy_object(Bucket=BUCKET, Key=new, CopySource={"Bucket": BUCKET, "Key": key})
                 return new
+            def download(key, path):
+                s3.download_file(BUCKET, key, path)
+            scorer = None if REALISM_SCORER == "none" else (lambda items: hps.score(items, lambda m: progress(job_id, m)))
             result = realism_check.retry(
                 job["type"], params, run=lambda p: RUNNERS[job["type"]](job, p, tempfile.mkdtemp(dir=workdir)),
                 check_one=check_one, copy=copy, progress=lambda msg: progress(job_id, msg),
-                seeds=lambda: int.from_bytes(os.urandom(4), "big"), label=lambda s: PROGRESS_PREFIX.__setitem__(0, s))
+                seeds=lambda: int.from_bytes(os.urandom(4), "big"), label=lambda s: PROGRESS_PREFIX.__setitem__(0, s),
+                pictures=lambda res: realism_check.pictures(job["type"], res, tempfile.mkdtemp(dir=workdir), download),
+                hps=scorer, screen=lambda paths: any(krea.flagged(x) for x in krea.score_images(paths)))
             models.CANCEL.clear()  # a cancel that ended the loop: the best try is the result
         else:
             result = RUNNERS[job["type"]](job, params, workdir)

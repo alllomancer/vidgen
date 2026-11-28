@@ -908,7 +908,8 @@ async function showRealism(jobId) {
 }
 function retryHtml(rr) {
   if (!rr || !Array.isArray(rr.attempts)) return "";
-  const rows = rr.attempts.map(a => `<li>try ${Number(a.try)}: ${typeof a.score === "number" ? `${Number(a.score)}/10` : "not scored"}${
+  const rows = rr.attempts.map(a => `<li>try ${Number(a.try)}: ${typeof a.score === "number" ? `${Number(a.score)}/10`
+    : typeof a.hps === "number" ? `not checked (scorer ${Number(a.hps).toFixed(2)}; another render of this prompt won)` : "not scored"}${
     Number(a.try) === Number(rr.best_try) ? " <b>(kept)</b>" : ""} <span class="hint">${esc(a.prompt || "")}</span></li>`).join("");
   return `<h3>Tries (${Number(rr.tries)}; stopped: ${esc(rr.stopped || "")})</h3><ol class="plain">${rows}</ol>`;
 }

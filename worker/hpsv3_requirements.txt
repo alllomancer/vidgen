@@ -1,0 +1,11 @@
+# HPSv3 (MizzenAI, ICCV 2025; MIT code, Apache-2.0 weights): the realism/preference scorer for "retry until it
+# looks real" (worker/hps.py, hps_score.py). Its own venv (/opt/hpsv3-venv): hpsv3 1.0.0 pins transformers 4.45.2,
+# which neither the Wan venv (4.55.4) nor the Krea venv (5.20.2) has. torch/torchvision are the Wan venv's, which run
+# on the g7e. pip resolves hpsv3's other requirements (deepspeed, trl, ...: imported by its training module, which
+# the inference code imports); pin them from `pip freeze` after the first install on the box.
+# Changing this file reinstalls the venv on the next retry job.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.9.0+cu128
+torchvision==0.24.0+cu128
+transformers==4.45.2
+hpsv3==1.0.0

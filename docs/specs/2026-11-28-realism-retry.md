@@ -99,3 +99,24 @@ And the 32B critic rates so many giveaways clear that "3 per clear, capped at 10
 - **Winner**: fewer points beats the best; the kept attempt is always the lowest-scoring one. On equal points the
   comparison decides, and only when asked both ways round (best first, then new first) it named the same picture;
   otherwise `compared: "unsure"` and the earlier try stays.
+
+## Update: rounds of seeds, a ranked history, and a trained scorer (2026-11-28)
+
+Approved by the user after a literature check (prompt revision + top seeds beats best-of-N alone, arXiv 2512.03534;
+OPRO feeds the optimizer its top solutions sorted by score, arXiv 2309.03409; HPSv3, ICCV 2025, a reward model
+trained on human preferences, reports more realistic colour, light and fewer artifacts):
+
+- **Rounds**: each round renders one prompt with `ROUND = 3` seeds (from round 2: the best try's seed kept, two
+  new), all of them screened by the content filter first, then scored by **HPSv3**; only the round's top render goes
+  to the 32B critic (judge + rewrite). So a lucky or unlucky seed no longer hides whether the prompt helped.
+  `realism_retries` still counts renders (25 = about 8 rounds); the last round is cut to the renders left. Stops
+  after `PATIENCE_ROUNDS = 2` rounds without a better score (or score 0). The side-by-side compare is no longer
+  asked; on equal points the higher HPSv3 score wins.
+- **History**: the rewrite sees the best `HISTORY_TOP = 8` scored tries, worst first and best last (OPRO).
+- **HPSv3**: MizzenAI/HPSv3 (MIT code, `hpsv3==1.0.0`; weights Apache-2.0 at `4f81e3e09edd`) on its base
+  Qwen2-VL-7B-Instruct (Apache-2.0 at `eed13092ef92`), ~33 GB, in its own venv `/opt/hpsv3-venv` (hpsv3 pins
+  transformers 4.45.2) with the Wan venv's torch 2.9.0+cu128; flash-attention off (`hpsv3_config.yaml`). Weights via
+  the model mirror (`models/hpsv3/*`, `models/qwen2-vl-7b/*`) or Hugging Face. If it fails, the round's first render is
+  checked and the loop goes on. `REALISM_SCORER=none` in `/etc/ai-video.env` checks every render (one per round).
+- Unchecked renders are listed with their HPSv3 score ("not checked, another render of this prompt won").
+- Open: pin hpsv3's transitive requirements from `pip freeze` after the first install on the box (Needs live check).

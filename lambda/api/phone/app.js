@@ -246,7 +246,8 @@ function retryList(rr) {
   if (!rr || !Array.isArray(rr.attempts)) return [];
   return [el("h3", {}, `Tries (${Number(rr.tries)}; stopped: ${String(rr.stopped || "")})`),
     el("ol", {}, rr.attempts.map((a) => el("li", {},
-      `try ${Number(a.try)}: ${typeof a.score === "number" ? `${Number(a.score)}/10` : "not scored"}`
+      `try ${Number(a.try)}: ${typeof a.score === "number" ? `${Number(a.score)}/10`
+        : typeof a.hps === "number" ? "not checked (another render of this prompt won)" : "not scored"}`
       + (Number(a.try) === Number(rr.best_try) ? " (kept)" : ""),
       el("div", { class: "sub" }, String(a.prompt || "")))))];
 }

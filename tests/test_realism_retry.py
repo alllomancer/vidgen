@@ -75,7 +75,8 @@ assert len(runs) == 3 and out["realism_retry"]["stopped"] == "score 0" and out["
 assert [r["prompt"] for r in runs] == ["a boat", "better 1", "better 2"]
 assert out["video_key"] == "outputs/m/j/attempt_3_video.mp4" and out["keyframe_key"] == "outputs/m/j/attempt_3_keyframe.png"
 assert ("outputs/m/j/keyframe.png", "attempt_2_keyframe.png") in copies
-assert out["realism_retry"]["attempts"][1] == {"try": 2, "score": 2, "signs": ["sign 2"], "prompt": "better 1", "seed": 101}
+assert out["realism_retry"]["attempts"][1] == {"try": 2, "score": 2, "signs": ["sign 2"], "prompt": "better 1", "seed": 101,
+                                               "picked": True}
 
 # ---- all tries used
 run, check_one, copy, seeds, runs, copies = fake("video", [5, 4, 3])
@@ -96,9 +97,9 @@ assert len(runs) == 2 and out["realism_retry"]["stopped"] == "the check failed: 
 # ---- the check gets the best try's pictures and the history (scores, prompts, which is best)
 run, check_one, copy, seeds, runs, copies = fake("photos", [6, 4, 5])
 out = rc.retry("photos", dict(params, realism_retries=3), run, check_one, copy, progress.append, seeds)
-assert [b for b, _ in calls] == [None, ["try1.png"], ["try2.png"]], calls
-assert calls[2][1] == [{"try": 1, "score": 6, "signs": ["sign 1"], "prompt": "x", "seed": 100, "best": False},
-                       {"try": 2, "score": 4, "signs": ["sign 2"], "prompt": "better 1", "seed": 101, "best": True}], calls[2][1]
+assert [b for b, _ in calls] == [None, None, None], "no side-by-side compare any more: the score (and scorer) decide"
+# OPRO-style history: scored tries, worst first and best last, the best marked
+assert [(h["try"], h["score"], h["best"]) for h in calls[2][1]] == [(1, 6, False), (2, 4, True)], calls[2][1]
 assert "_images" not in out["realism"], "internal picture paths stay out of the result"
 
 # ---- the score decides, so the kept attempt is always the lowest-scoring one (a comparison that kept saying "B" made
@@ -119,6 +120,60 @@ assert rc._better({"score": 4, "points": 8}, best) and not rc._better({"score": 
 assert rc._better({"score": 5, "points": 9, "compared": "B"}, best), "a tie: an agreeing comparison decides"
 assert not rc._better({"score": 5, "points": 9, "compared": "unsure"}, best) and not rc._better({"score": 5, "points": 9}, best)
 assert rc._better({"score": 3}, {"score": 4, "verdict": {"score": 4}}), "a verdict without points: 2 per score step"
+
+# ---- with the scorer: rounds of 3 renders of one prompt; the scorer picks which one the critic sees
+def scorer_fakes(scores_per_render, verdict_scores):
+    """renders get HPSv3 scores in order; each round's pick gets the next critic score."""
+    run, check_one, copy, seeds, runs, copies = fake("photos", verdict_scores)
+    checked, hps_calls, screened = [], [], []
+    vs = iter(verdict_scores)
+    def check(p, res, best=None, history=()):
+        checked.append(p["seed"])
+        s = next(vs)
+        return {"score": s, "points": 2 * s, "signs": [f"s{len(checked)}"], "scenes": [f"better {len(checked)}"],
+                "_images": [f"r{len(checked)}.png"]}
+    it = iter(scores_per_render)
+    def hps(items):
+        hps_calls.append([i["images"] for i in items])
+        return [next(it) for _ in items]
+    pictures = lambda res: [f"pic{res['seed']}.png"]  # noqa: E731
+    screen = lambda paths: screened.append(list(paths)) or False  # noqa: E731
+    return run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened
+
+run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened = scorer_fakes(
+    [0.1, 0.9, 0.5,   0.2, 0.3, 0.8,   0.4, 0.1, 0.2,   0.7, 0.6, 0.5], [6, 4, 5, 5])
+out = rc.retry("photos", dict(params, realism_retries=25), run, check, copy, progress.append, seeds,
+               pictures=pictures, hps=hps, screen=screen)
+rr = out["realism_retry"]
+assert rr["rounds_of"] == 3 and rr["tries"] == 12 and rr["stopped"] == "no better score in 2 rounds", rr
+assert [len(c) for c in hps_calls] == [3, 3, 3, 3] and len(screened) == 4 and all(len(x) == 3 for x in screened)
+# round seeds: [100 101 102] [101 103 104] [104 105 106] [104 107 108]; picks by scorer: 101, 104, then the kept
+# best seed 104 (with the new prompt) wins rounds 3 and 4
+assert checked == [101, 104, 104, 104], checked
+assert rr["best_try"] == 6 and out["realism"]["score"] == 4 and out["photo_1_key"].endswith("attempt_6_photo_1.png")
+# round 2 rendered the round-1 suggestion; round 3 kept round 2's best seed (104) and tried two new ones
+assert [r["scenes"][0].get("prompt") for r in runs[3:6]] == ["better 1"] * 3 and runs[6]["seed"] == 104
+picked = [a["try"] for a in rr["attempts"] if a.get("picked")]
+assert picked == [2, 6, 7, 10] and all(a["score"] is None for a in rr["attempts"] if not a.get("picked"))
+assert rr["attempts"][1]["hps"] == 0.9 and rr["attempts"][1]["score"] == 6
+# a tie on points goes to the higher scorer value
+assert rc._better({"score": 4, "points": 8}, {"score": 4, "verdict": {"score": 4, "points": 8}, "hps": 0.3}, 0.5)
+assert not rc._better({"score": 4, "points": 8}, {"score": 4, "verdict": {"score": 4, "points": 8}, "hps": 0.6}, 0.5)
+# sexual content in a round: screened before the scorer, the loop stops
+run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened = scorer_fakes([0.1] * 9, [6, 4])
+out = rc.retry("photos", dict(params, realism_retries=25), run, check, copy, progress.append, seeds,
+               pictures=pictures, hps=hps, screen=lambda paths: len(checked) == 1)
+assert out["realism_retry"]["stopped"] == rc.SKIPPED and len(hps_calls) == 1 and out["realism"]["score"] == 6
+# the scorer failing: the round's first render is checked, the loop goes on
+run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened = scorer_fakes([], [6, 0])
+out = rc.retry("photos", dict(params, realism_retries=25), run, check, copy, progress.append, seeds,
+               pictures=pictures, hps=lambda items: (_ for _ in ()).throw(RuntimeError("no venv")), screen=screen)
+assert checked == [100, 100] and out["realism_retry"]["stopped"] == "score 0" and out["realism"]["score"] == 0  # first render = kept seed
+# the last round is cut to the tries left
+run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened = scorer_fakes([0.5] * 5, [6, 5])
+out = rc.retry("photos", dict(params, realism_retries=5), run, check, copy, progress.append, seeds,
+               pictures=pictures, hps=hps, screen=screen)
+assert out["realism_retry"]["tries"] == 5 and [len(c) for c in hps_calls] == [3, 2]
 
 # ---- a render failing on a later try keeps the best so far; on try 1 it fails the job
 run, check_one, copy, seeds, runs, copies = fake("photos", [5, 3, 9])

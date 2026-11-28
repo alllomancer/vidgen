@@ -70,6 +70,8 @@ data "aws_iam_policy_document" "worker" {
       "${aws_s3_bucket.data.arn}/models/nsfw-filter/*",
       "${aws_s3_bucket.data.arn}/models/helios/*",
       "${aws_s3_bucket.data.arn}/models/qwen3-vl-32b/*",
+      "${aws_s3_bucket.data.arn}/models/hpsv3/*",
+      "${aws_s3_bucket.data.arn}/models/qwen2-vl-7b/*",
     ]
   }
 
