@@ -560,7 +560,8 @@ calls, puts = [], []
 vidgen.api = lambda m, p, b=None: calls.append((m, p, b)) or (
     {"version": 3, "urls": {"high": "https://u/h", "low": "https://u/l"}} if m == "POST"
     else {"name": "noir", "version": 3, "single_file": b is None, "trigger": b["trigger"], "current": True})
-vidgen.put_file = lambda url, path, label="": puts.append((url, os.path.basename(path)))
+vidgen.put_file = lambda url, path, label="", on_bytes=None: puts.append((url, os.path.basename(path))) or (
+    on_bytes and on_bytes(os.path.getsize(path)))
 d = tempfile.mkdtemp()
 
 
@@ -613,9 +614,53 @@ assert "Krea 2 LoRA" in said and "both experts" not in said, said
 vidgen.api = lambda m, p, b=None: calls.append((m, p, b)) or (
     {"version": 3, "urls": {"high": "https://u/h", "low": "https://u/l"}} if m == "POST"
     else {"name": "noir", "version": 3, "single_file": b is None, "trigger": b["trigger"], "current": True})
+# upload progress: checking -> uploading (bytes) -> registering -> done, for single PUTs and parallel parts
+events = []
 calls.clear()
-ui.add_lora({"name": "noir", "file": hi, "trigger": "t"})
+vidgen.lora_upload("noir", hi, lo, "t", progress=events.append)
+phases = [e["phase"] for e in events]
+assert phases[0] == "checking" and phases[-2:] == ["registering", "done"] and "uploading" in phases, phases
+total = os.path.getsize(hi) + os.path.getsize(lo)
+assert events[-1]["bytes_done"] == events[-1]["bytes_total"] == total and events[-1]["version"] == 3
+assert max(e.get("bytes_done", 0) for e in events if e["phase"] == "uploading") == total
+real_um = vidgen.upload_multipart
+vidgen.upload_multipart = lambda spec, path, on_bytes=None: on_bytes and [on_bytes(n) for n in (40, os.path.getsize(path) - 40)]
+api_mp = vidgen.api
+vidgen.api = lambda m, p, b=None: ({"version": 4, "urls": {}, "multipart": {"high": {"part_urls": ["a", "b"]}}}
+                                   if m == "POST" else {"name": "noir", "version": 4})
+events.clear()
+vidgen.lora_upload("noir", hi, progress=events.append)
+assert events[-1]["bytes_done"] == os.path.getsize(hi) and events[-1]["version"] == 4, events[-1]
+vidgen.upload_multipart, vidgen.api = real_um, api_mp
+# the dashboard runs uploads in the background and lists their progress
+import time as _t  # noqa: E402
+
+
+def wait_upload(uid):
+    for _ in range(200):
+        u = next(x for x in ui.lora_uploads()["uploads"] if x["id"] == uid)
+        if u["state"] != "running":
+            return u
+        _t.sleep(0.01)
+    raise AssertionError("upload still running")
+
+
+calls.clear()
+r = ui.add_lora({"name": "noir", "file": hi, "trigger": "t"})
+u = wait_upload(r["upload_id"])
 assert nosz(calls[0]) == ("POST", "/loras/noir/uploads", {"files": "single", "model": "t2v"})
+assert u["state"] == "done" and u["label"] == "noir" and u["result"]["version"] == 3 and u["phase"] == "done"
+assert u["bytes_done"] == u["bytes_total"] == os.path.getsize(hi)
+_stubs.expect_error(ui.add_lora, {"name": "noir", "file": os.path.join(d, "nope.safetensors")}, contains="not found")
+ok_api = vidgen.api
+vidgen.api = lambda m, p, b=None: (_ for _ in ()).throw(vidgen.ApiError("HTTP 500: boom")) if m == "PUT" else ok_api(m, p, b)
+u = wait_upload(ui.add_lora({"name": "noir", "file": hi})["upload_id"])
+assert u["state"] == "failed" and "boom" in u["error"], u
+vidgen.api = ok_api
+with ui.LORA_UPLOADS_LOCK:  # finished uploads leave the list after LORA_UPLOAD_KEEP seconds
+    ui.LORA_UPLOADS[u["id"]]["finished_at"] = _t.time() - ui.LORA_UPLOAD_KEEP - 1
+assert u["id"] not in [x["id"] for x in ui.lora_uploads()["uploads"]]
+assert all(x["state"] in ("done", "running") for x in ui.lora_uploads()["uploads"])
 # local copies of every LoRA: lora pull / the watcher download missing versions to <download dir>/loras/
 dl_root = tempfile.mkdtemp()
 real_download_dir, real_state = vidgen.download_dir, vidgen.STATE_DIR

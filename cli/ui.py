@@ -265,6 +265,58 @@ def pick_file():
 LORA_NAME = THEME_NAME
 
 
+# LoRA uploads running in this process (Learning > Add a LoRA file, avatar Upload LoRAs): {id: state}, so the page
+# can show each one's progress. Finished ones stay LORA_UPLOAD_KEEP seconds for their result or error.
+LORA_UPLOADS = {}
+LORA_UPLOADS_LOCK = threading.Lock()
+LORA_UPLOAD_KEEP = 600
+
+
+def _lora_upload_thread(label, work):
+    """Run work(progress) in the background; returns the upload's id (GET /api/lora-uploads shows it)."""
+    upload_id = secrets.token_hex(4)
+    now = time.time()
+    with LORA_UPLOADS_LOCK:
+        LORA_UPLOADS[upload_id] = {"id": upload_id, "label": label, "state": "running", "phase": "starting",
+                                   "bytes_done": 0, "bytes_total": 0, "started_at": now}
+
+    def progress(p):
+        with LORA_UPLOADS_LOCK:
+            LORA_UPLOADS[upload_id].update({k: v for k, v in p.items() if k in
+                                            ("what", "phase", "file", "bytes_done", "bytes_total", "version")})
+
+    def run():
+        try:
+            result = work(progress)
+            with LORA_UPLOADS_LOCK:
+                LORA_UPLOADS[upload_id].update(state="done", phase="done", result=result, finished_at=time.time())
+        except (vidgen.ApiError, OSError, ValueError) as e:
+            with LORA_UPLOADS_LOCK:
+                LORA_UPLOADS[upload_id].update(state="failed", error=str(e)[:500], finished_at=time.time())
+
+    threading.Thread(target=run, daemon=True).start()
+    return upload_id
+
+
+def lora_uploads():
+    """The running LoRA uploads and the ones that finished in the last LORA_UPLOAD_KEEP seconds, newest first."""
+    cutoff = time.time() - LORA_UPLOAD_KEEP
+    with LORA_UPLOADS_LOCK:
+        for k in [k for k, u in LORA_UPLOADS.items() if u.get("finished_at", time.time()) < cutoff]:
+            LORA_UPLOADS.pop(k)
+        items = [dict(u) for u in LORA_UPLOADS.values()]
+    return {"uploads": sorted(items, key=lambda u: u["started_at"], reverse=True)}
+
+
+def _local_check(paths, expect=None):
+    """The CLI's file checks (exists, .safetensors, kind from the header, pair rules) before a background upload
+    starts, so a wrong file is the user's error right away (400), not a failed upload later."""
+    try:
+        vidgen._check_lora_files(paths, expect)
+    except vidgen.ApiError as e:
+        raise ValueError(str(e))
+
+
 def add_avatar_loras(name, body):
     """Avatars > Upload LoRAs: the avatar's Krea 2 file and/or Wan file (or high + low), by path, uploaded as its own
     LoRAs and marked ready. docs/specs/2026-11-27-avatar-lora-upload.md"""
@@ -275,12 +327,19 @@ def add_avatar_loras(name, body):
     for p in filter(None, paths.values()):
         if not os.path.isabs(os.path.expanduser(p)):
             raise ValueError(f"{p}: give the full path")
-    try:
-        return {"uploaded": vidgen.avatar_lora_upload(name, paths["krea"], paths["wan"], paths["wan_low"])}
-    except vidgen.ApiError as e:
-        if e.status is None:  # a local check (wrong kind, missing file): the user's input, not the server
-            raise ValueError(str(e))
-        raise
+    if not (paths["krea"] or paths["wan"]):
+        raise ValueError("choose a Krea 2 file and/or a Wan file")
+    if paths["wan_low"] and not paths["wan"]:
+        raise ValueError("the Wan low-noise file needs a Wan (high-noise) file")
+    for want, slot in (("krea2", ("krea",)), ("t2v", ("wan", "wan_low"))):  # quick local checks now (headers only):
+        files = [os.path.expanduser(paths[k]) for k in slot if paths[k]]  # a wrong file is refused at once
+        if files:
+            _local_check(files, want)
+    upload_id = _lora_upload_thread(
+        f"{name}'s LoRAs",
+        lambda progress: {"uploaded": vidgen.avatar_lora_upload(name, paths["krea"], paths["wan"], paths["wan_low"],
+                                                                progress=progress)})
+    return {"upload_id": upload_id}
 
 
 def add_lora(body):
@@ -295,8 +354,11 @@ def add_lora(body):
     for path in [high] + ([low] if low else []):
         if not os.path.isabs(os.path.expanduser(path)):
             raise ValueError(f"{path}: give the full path")
-    return vidgen.lora_upload(name, high, low, str(body.get("trigger") or "").strip(),
-                              str(body.get("description") or "").strip(), body.get("make_current", True) is not False)
+    _local_check([os.path.expanduser(p) for p in [high] + ([low] if low else [])])
+    trigger, description = str(body.get("trigger") or "").strip(), str(body.get("description") or "").strip()
+    current = body.get("make_current", True) is not False
+    return {"upload_id": _lora_upload_thread(name, lambda progress: vidgen.lora_upload(
+        name, high, low, trigger, description, current, progress=progress))}
 
 
 # ---------------------------------------------------------------- jobs
@@ -753,9 +815,11 @@ def make_handler(port, token):
                     return self._send(200, {"file": pick_file()})
                 m = re.fullmatch(r"/api/avatars/([a-z0-9][a-z0-9_-]{0,31})/loras", path)
                 if m and method == "POST":
-                    return self._send(201, add_avatar_loras(m.group(1), self._body()))
+                    return self._send(202, add_avatar_loras(m.group(1), self._body()))
+                if method == "GET" and path == "/api/lora-uploads":
+                    return self._send(200, lora_uploads())
                 if method == "POST" and path == "/api/loras":
-                    return self._send(201, add_lora(self._body()))
+                    return self._send(202, add_lora(self._body()))
                 return self._send(404, {"error": "not found"})
             except NotImplementedError as e:
                 return self._send(501, {"error": str(e)})

@@ -41,7 +41,7 @@ def api(method, path, body=None):
 
 
 vidgen.api = ui.vidgen.api = api
-vidgen.put_file = lambda url, path, label: puts.append((url, os.path.basename(path)))
+vidgen.put_file = lambda url, path, label, on_bytes=None: puts.append((url, os.path.basename(path)))
 
 out = vidgen.avatar_lora_upload("Dana", krea, high, low)
 assert [c[:2] for c in calls] == [("POST", "/avatars/dana/loras/krea/uploads"), ("PUT", "/avatars/dana/loras/krea/versions/3"),
@@ -75,8 +75,16 @@ for args in [(), (None, None, low)]:
         pass
 
 # the dashboard route: full paths only; a local check comes back as the user's mistake (400), not a server error
+# (uploads run in the background: the route answers with an id, GET /api/lora-uploads shows the result)
+import time  # noqa: E402
 calls.clear()
-assert len(ui.add_avatar_loras("dana", {"krea": krea})["uploaded"]) == 1
+uid = ui.add_avatar_loras("dana", {"krea": krea})["upload_id"]
+for _ in range(200):
+    up = next(u for u in ui.lora_uploads()["uploads"] if u["id"] == uid)
+    if up["state"] != "running":
+        break
+    time.sleep(0.01)
+assert up["state"] == "done" and len(up["result"]["uploaded"]) == 1 and up["label"] == "dana's LoRAs", up
 for body in ({"krea": "k.safetensors"}, {"wan": "~nope/x"}):
     try:
         ui.add_avatar_loras("dana", body)

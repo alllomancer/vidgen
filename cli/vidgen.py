@@ -46,6 +46,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1314,11 +1315,25 @@ def captions_command(args):
 MAX_LORA_BYTES = 2 * 1024 ** 3
 
 
-def put_file(url, path, label=""):
-    """Stream a (large) file to a presigned PUT URL without reading it all into memory."""
+class _Counted:
+    """A file whose reads are counted (on_bytes(n) per block), for upload progress."""
+
+    def __init__(self, f, on_bytes):
+        self.f, self.on_bytes = f, on_bytes
+
+    def read(self, n=-1):
+        data = self.f.read(n)
+        if data:
+            self.on_bytes(len(data))
+        return data
+
+
+def put_file(url, path, label="", on_bytes=None):
+    """Stream a (large) file to a presigned PUT URL without reading it all into memory; on_bytes(n) as it goes."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
-        req = urllib.request.Request(url, data=f, method="PUT", headers={"Content-Length": str(size)})
+        req = urllib.request.Request(url, data=_Counted(f, on_bytes) if on_bytes else f, method="PUT",
+                                     headers={"Content-Length": str(size)})
         if label:
             print(f"uploading {label}: {os.path.basename(path)} ({size / 1024 ** 2:.0f} MB)", flush=True)
         urllib.request.urlopen(req, timeout=3600).close()
@@ -1360,15 +1375,15 @@ def lora_kind(header):
     return "krea2" if krea and not any(WAN_MARKERS.search(k) for k in keys) else "t2v"
 
 
-def lora_upload(name, high, low=None, trigger="", description="", make_current=True):
+def lora_upload(name, high, low=None, trigger="", description="", make_current=True, progress=None):
     """Add a LoRA file made elsewhere as a new version of NAME. The kind comes from the file: a Krea 2
     LoRA is one file; for Wan one file serves both Wan 2.2 experts, or with two, `high` goes to the
     high-noise expert and `low` to the low-noise one."""
     return _upload_lora(f"/loras/{name.lower()}", high, low,
-                        {"trigger": trigger, "description": description, "make_current": make_current})
+                        {"trigger": trigger, "description": description, "make_current": make_current}, progress=progress)
 
 
-def avatar_lora_upload(name, krea=None, wan=None, wan_low=None):
+def avatar_lora_upload(name, krea=None, wan=None, wan_low=None, progress=None):
     """Upload an avatar's own LoRAs made elsewhere: the Krea 2 file and/or the Wan file (or high + low pair) become
     the next versions of avatar-<name> / avatar-<name>-wan, ready on the avatar. docs/specs/2026-11-27-avatar-lora-upload.md"""
     if not (krea or wan):
@@ -1381,7 +1396,8 @@ def avatar_lora_upload(name, krea=None, wan=None, wan_low=None):
              (("krea", krea, None, "krea2"), ("wan", wan, wan_low, "t2v")) if high]
     for _, high, low, want in slots:  # every file checked before any is uploaded: no half-done upload
         _check_lora_files([os.path.expanduser(p) for p in ([high, low] if low else [high])], want)
-    return [_upload_lora(f"/avatars/{name.lower()}/loras/{kind}", high, low, None, expect=want)
+    return [_upload_lora(f"/avatars/{name.lower()}/loras/{kind}", high, low, None, expect=want,
+                         progress=progress, what="Krea 2 LoRA" if kind == "krea" else "Wan LoRA")
             for kind, high, low, want in slots]
 
 
@@ -1403,22 +1419,38 @@ def _check_lora_files(paths, expect=None):
     return kinds
 
 
-def _upload_lora(base, high, low, register_body, expect=None):
-    """Check the file(s) here, reserve at <base>/uploads, PUT them, register at <base>/versions/<N>."""
+def _upload_lora(base, high, low, register_body, expect=None, progress=None, what="LoRA"):
+    """Check the file(s) here, reserve at <base>/uploads, PUT them, register at <base>/versions/<N>.
+    progress(dict) is told {what, phase: checking|uploading|registering|done, file, bytes_done, bytes_total}."""
+    report = progress or (lambda p: None)
     paths = [os.path.expanduser(p) for p in ([high, low] if low else [high])]
+    report({"what": what, "phase": "checking", "file": os.path.basename(paths[0])})
     kinds = _check_lora_files(paths, expect)
     model = kinds[0]
     sizes = {part: os.path.getsize(path) for part, path in zip(("high", "low"), paths)}
+    total, done = sum(sizes.values()), [0]
+    lock = threading.Lock()
+
+    def sent(n):  # parts upload in parallel threads
+        with lock:
+            done[0] += n
+            report({"what": what, "phase": "uploading", "bytes_done": done[0], "bytes_total": total})
+
     r = api("POST", f"{base}/uploads", {"files": "pair" if low else "single", "model": model, "sizes": sizes})
     for part, path in zip(("high", "low"), paths):
         label = f"{part}-noise file" if low else ("Krea 2 LoRA" if model == "krea2" else "LoRA")
+        report({"what": what, "phase": "uploading", "file": os.path.basename(path), "bytes_done": done[0],
+                "bytes_total": total})
         if part in (r.get("multipart") or {}):  # big file: parallel parts
             print(f"uploading {label}: {os.path.basename(path)} ({sizes[part] / 1024 ** 2:.0f} MB, "
                   f"{len(r['multipart'][part]['part_urls'])} parts in parallel)", flush=True)
-            upload_multipart(r["multipart"][part], path)
+            upload_multipart(r["multipart"][part], path, on_bytes=sent)
         else:
-            put_file(r["urls"][part], path, label)
-    return api("PUT", f"{base}/versions/{r['version']}", register_body)
+            put_file(r["urls"][part], path, label, on_bytes=sent)
+    report({"what": what, "phase": "registering", "bytes_done": total, "bytes_total": total})
+    out = api("PUT", f"{base}/versions/{r['version']}", register_body)
+    report({"what": what, "phase": "done", "bytes_done": total, "bytes_total": total, "version": out.get("version")})
+    return out
 
 
 # Local copies of every LoRA (trained, uploaded, avatar): <download dir>/loras/<name>/v<N>/. `.files.json`

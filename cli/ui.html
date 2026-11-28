@@ -31,6 +31,13 @@
   .now { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--idle-bg); font-size: 13px; }
   @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } main, header { padding-left: 16px; padding-right: 16px; } }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  #lora-uploads { margin: 16px 0 0; }
+  #lora-uploads ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 10px; }
+  #lora-uploads li { display: grid; gap: 4px; }
+  #lora-uploads .up-line { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+  #lora-uploads progress { width: 100%; height: 8px; accent-color: var(--accent); }
+  #lora-uploads .up-done { color: var(--ok); }
+  #lora-uploads .up-failed { color: var(--bad); }
   .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
   .big { font-size: 22px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
   dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 12px 0 0; }
@@ -233,6 +240,11 @@ form:not(.krea) .krea-text { display: none !important; }
       <dl id="models-dl"><dt>…</dt><dd></dd></dl>
     </section>
   </div>
+
+  <section class="card" id="lora-uploads" aria-labelledby="lora-uploads-h" hidden>
+    <h2 id="lora-uploads-h">LoRA uploads</h2>
+    <ul id="lora-uploads-list"></ul>
+  </section>
 
   <div class="tabs" role="tablist">
     <button role="tab" id="tab-history" aria-selected="true" aria-controls="panel-history">History</button>
@@ -605,6 +617,46 @@ async function api(method, path, body) {
 }
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// LoRA uploads running in the dashboard's process (Learning > Add a LoRA file, Avatars > Upload LoRAs): phase and
+// bytes sent; polled every 2 s while one runs. A finished upload toasts its result once and refreshes the lists.
+const UPLOAD_PHASES = {starting: "Starting", checking: "Checking the file", uploading: "Uploading",
+                       registering: "Registering on the server", done: "Done"};
+let uploadTimer = null, uploadSeen = null;
+function mb(n) { return (n / 1024 ** 2).toFixed(n >= 100 * 1024 ** 2 ? 0 : 1); }
+function uploadResult(u) {
+  const r = u.result || {};
+  if (r.uploaded) return r.uploaded.map(x => `${x.model === "krea2" ? "Krea 2" : "Wan"} LoRA v${x.version}`).join(" and ") + " ready";
+  return r.name ? `${r.name} v${r.version} added${r.current ? "; --lora " + r.name + " uses it" : ""}` : "done";
+}
+async function refreshUploads() {
+  clearTimeout(uploadTimer);
+  let list;
+  try { list = (await api("GET", "/api/lora-uploads")).uploads || []; } catch (e) { return; }
+  const first = uploadSeen === null;
+  uploadSeen = uploadSeen || new Set();
+  $("lora-uploads").hidden = !list.length;
+  $("lora-uploads-list").innerHTML = list.map(u => {
+    const pct = u.bytes_total ? Math.min(100, Math.round(100 * u.bytes_done / u.bytes_total)) : 0;
+    const what = u.what ? ` · ${esc(u.what)}` : "";
+    const status = u.state === "failed" ? `<span class="up-failed">Failed: ${esc(u.error || "")}</span>`
+      : u.state === "done" ? `<span class="up-done">${esc(uploadResult(u))}</span>`
+      : `${esc(UPLOAD_PHASES[u.phase] || u.phase || "")}${u.file ? " " + esc(u.file) : ""}` +
+        (u.bytes_total ? ` · ${mb(u.bytes_done)} of ${mb(u.bytes_total)} MB (${pct}%)` : "");
+    const bar = u.state === "running" && u.bytes_total
+      ? `<progress max="100" value="${pct}" aria-label="${esc(u.label)} upload ${pct}%"></progress>` : "";
+    return `<li><div class="up-line"><b>${esc(u.label)}</b>${what}<span>${status}</span></div>${bar}</li>`;
+  }).join("");
+  let refresh = false;
+  for (const u of list) {
+    if (u.state === "running" || uploadSeen.has(u.id)) continue;
+    uploadSeen.add(u.id);
+    if (first) continue;  // finished before this page loaded: listed, not announced again
+    toast(u.state === "done" ? `${u.label}: ${uploadResult(u)}` : `${u.label}: upload failed`);
+    refresh = true;
+  }
+  if (refresh) { loadThemes(); loadCreateOptions(); }
+  if (list.some(u => u.state === "running")) uploadTimer = setTimeout(refreshUploads, 2000);
+}
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 3500); }
 // Errors stay in the header until dismissed (a toast is gone before a long message can be read).
 function showError(msg) {
@@ -1209,14 +1261,15 @@ $("add-lora").onsubmit = async e => {
   e.preventDefault();
   const f = $("add-lora"), btn = $("lora-go");
   $("lora-err").textContent = "";
-  btn.disabled = true; btn.textContent = "Uploading and checking…";
+  btn.disabled = true; btn.textContent = "Checking the file…";
   try {
-    const r = await api("POST", "/api/loras", {name: f.elements.name.value.trim().toLowerCase(), file: f.elements.file.value.trim(),
+    const name = f.elements.name.value.trim().toLowerCase();
+    await api("POST", "/api/loras", {name, file: f.elements.file.value.trim(),
       low: f.elements.low.value.trim() || undefined, trigger: f.elements.trigger.value.trim(),
       description: f.elements.description.value.trim(), make_current: f.elements.make_current.checked});
-    toast(`Added ${r.name} v${r.version}${r.current ? "; --lora " + r.name + " uses it" : ""}`);
+    toast(`Uploading ${name}: see LoRA uploads at the top`);
     f.reset();
-    loadThemes(); loadCreateOptions();
+    refreshUploads();
   } catch (err) { $("lora-err").textContent = err.message || String(err); }
   finally { btn.disabled = false; btn.textContent = "Upload LoRA"; }
 };
@@ -1533,10 +1586,9 @@ $("avatars").onclick = async e => {
       const body = {krea: f.elements.krea.value.trim(), wan: f.elements.wan.value.trim(), wan_low: f.elements.wan_low.value.trim()};
       if (!body.krea && !body.wan) { showError("Choose a Krea 2 file and/or a Wan file"); return; }
       b.disabled = true;
-      toast(`Uploading ${name}'s LoRAs… (big files take a while)`);
-      const r = await api("POST", `${path}/loras`, body);
-      toast((r.uploaded || []).map(u => `${u.model === "krea2" ? "Krea 2" : "Wan"} LoRA v${u.version}`).join(" and ") + ` ready for ${name}`);
-      await loadCreateOptions();
+      await api("POST", `${path}/loras`, body);
+      toast(`Uploading ${name}'s LoRAs: see LoRA uploads at the top`);
+      refreshUploads();
       return;
     }
     if (d.avatarDelete) {
@@ -2040,7 +2092,7 @@ for (const tab of document.querySelectorAll('[role="tab"]')) {
   };
 }
 $("refresh").onclick = () => { loadStatus(); loadJobs(); loadThemes(); loadCreateOptions(); };
-loadStatus(); loadJobs(); loadThemes(); loadCreateOptions();
+loadStatus(); loadJobs(); loadThemes(); loadCreateOptions(); refreshUploads();
 // ---------------------------------------------------------------- phones (docs/specs/2026-11-27-phone-pairing.md)
 let pairTimer = null, pendingShown = "";
 const setText = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };  // no re-announcing
