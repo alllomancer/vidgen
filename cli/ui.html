@@ -621,7 +621,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 // bytes sent; polled every 2 s while one runs. A finished upload toasts its result once and refreshes the lists.
 const UPLOAD_PHASES = {starting: "Starting", checking: "Checking the file", uploading: "Uploading",
                        registering: "Registering on the server", done: "Done"};
-let uploadTimer = null, uploadSeen = null;
+let uploadTimer = null, uploadSeen = null, uploadGen = 0;
 function mb(n) { return (n / 1024 ** 2).toFixed(n >= 100 * 1024 ** 2 ? 0 : 1); }
 function uploadResult(u) {
   const r = u.result || {};
@@ -630,8 +630,14 @@ function uploadResult(u) {
 }
 async function refreshUploads() {
   clearTimeout(uploadTimer);
+  const gen = ++uploadGen;  // a newer call takes over: no second polling loop
   let list;
-  try { list = (await api("GET", "/api/lora-uploads")).uploads || []; } catch (e) { return; }
+  try { list = (await api("GET", "/api/lora-uploads")).uploads || []; }
+  catch (e) {  // the dashboard restarting, say: try again while the panel still shows uploads
+    if (gen === uploadGen && !$("lora-uploads").hidden) uploadTimer = setTimeout(refreshUploads, 5000);
+    return;
+  }
+  if (gen !== uploadGen) return;
   const first = uploadSeen === null;
   uploadSeen = uploadSeen || new Set();
   $("lora-uploads").hidden = !list.length;

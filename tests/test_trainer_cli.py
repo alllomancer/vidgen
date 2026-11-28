@@ -657,10 +657,15 @@ vidgen.api = lambda m, p, b=None: (_ for _ in ()).throw(vidgen.ApiError("HTTP 50
 u = wait_upload(ui.add_lora({"name": "noir", "file": hi})["upload_id"])
 assert u["state"] == "failed" and "boom" in u["error"], u
 vidgen.api = ok_api
+# any error ends the upload as failed (never "running" forever), e.g. a malformed reply from the server
+vidgen.api = lambda m, p, b=None: {"version": 9} if m == "POST" else ok_api(m, p, b)  # no "urls": KeyError
+u2 = wait_upload(ui.add_lora({"name": "noir", "file": hi})["upload_id"])
+assert u2["state"] == "failed" and u2["error"], u2
+vidgen.api = ok_api
 with ui.LORA_UPLOADS_LOCK:  # finished uploads leave the list after LORA_UPLOAD_KEEP seconds
     ui.LORA_UPLOADS[u["id"]]["finished_at"] = _t.time() - ui.LORA_UPLOAD_KEEP - 1
 assert u["id"] not in [x["id"] for x in ui.lora_uploads()["uploads"]]
-assert all(x["state"] in ("done", "running") for x in ui.lora_uploads()["uploads"])
+assert u2["id"] in [x["id"] for x in ui.lora_uploads()["uploads"]], "a recent failure stays listed"
 # local copies of every LoRA: lora pull / the watcher download missing versions to <download dir>/loras/
 dl_root = tempfile.mkdtemp()
 real_download_dir, real_state = vidgen.download_dir, vidgen.STATE_DIR

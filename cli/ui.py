@@ -290,9 +290,10 @@ def _lora_upload_thread(label, work):
             result = work(progress)
             with LORA_UPLOADS_LOCK:
                 LORA_UPLOADS[upload_id].update(state="done", phase="done", result=result, finished_at=time.time())
-        except (vidgen.ApiError, OSError, ValueError) as e:
+        except Exception as e:  # noqa: BLE001 - any error ends it as failed: never "running" forever
             with LORA_UPLOADS_LOCK:
-                LORA_UPLOADS[upload_id].update(state="failed", error=str(e)[:500], finished_at=time.time())
+                LORA_UPLOADS[upload_id].update(state="failed", error=(str(e) or type(e).__name__)[:500],
+                                               finished_at=time.time())
 
     threading.Thread(target=run, daemon=True).start()
     return upload_id

@@ -85,6 +85,13 @@ for _ in range(200):
         break
     time.sleep(0.01)
 assert up["state"] == "done" and len(up["result"]["uploaded"]) == 1 and up["label"] == "dana's LoRAs", up
+# Krea + Wan in one go: the bytes count across both files (the bar doesn't drop back to 0 for the second)
+seen = []
+vidgen.avatar_lora_upload("dana", krea, high, None, progress=seen.append)
+sizes_all = os.path.getsize(krea) + os.path.getsize(high)
+assert all(e.get("bytes_total") in (None, sizes_all) for e in seen), seen
+done_seq = [e["bytes_done"] for e in seen if "bytes_done" in e]
+assert done_seq == sorted(done_seq) and done_seq[-1] == sizes_all, done_seq
 for body in ({"krea": "k.safetensors"}, {"wan": "~nope/x"}):
     try:
         ui.add_avatar_loras("dana", body)

@@ -1396,9 +1396,25 @@ def avatar_lora_upload(name, krea=None, wan=None, wan_low=None, progress=None):
              (("krea", krea, None, "krea2"), ("wan", wan, wan_low, "t2v")) if high]
     for _, high, low, want in slots:  # every file checked before any is uploaded: no half-done upload
         _check_lora_files([os.path.expanduser(p) for p in ([high, low] if low else [high])], want)
-    return [_upload_lora(f"/avatars/{name.lower()}/loras/{kind}", high, low, None, expect=want,
-                         progress=progress, what="Krea 2 LoRA" if kind == "krea" else "Wan LoRA")
-            for kind, high, low, want in slots]
+    sizes = [sum(os.path.getsize(os.path.expanduser(p)) for p in ([high, low] if low else [high]))
+             for _, high, low, _ in slots]
+    out = []
+    for i, (kind, high, low, want) in enumerate(slots):  # one progress across all files: the bar never drops back
+        offset, last = sum(sizes[:i]), i == len(slots) - 1
+
+        def slot_progress(p, offset=offset, last=last):
+            if progress is None:
+                return
+            p = dict(p)
+            if "bytes_done" in p:
+                p.update(bytes_done=offset + p["bytes_done"], bytes_total=sum(sizes))
+            if p.get("phase") == "done" and not last:
+                p["phase"] = "registering"
+            progress(p)
+
+        out.append(_upload_lora(f"/avatars/{name.lower()}/loras/{kind}", high, low, None, expect=want,
+                                progress=slot_progress, what="Krea 2 LoRA" if kind == "krea" else "Wan LoRA"))
+    return out
 
 
 def _check_lora_files(paths, expect=None):
