@@ -9,3 +9,15 @@ torch==2.9.0+cu128
 torchvision==0.24.0+cu128
 transformers==4.45.2
 hpsv3==1.0.0
+# Imported by hpsv3's training module, which its inference code imports, but missing from its requirements:
+matplotlib==3.9.2
+tensorboard==2.18.0
+# Its other requirements, pinned to releases of transformers 4.45.2's time (newer trl wants a newer transformers):
+trl==0.11.4
+peft==0.13.2
+accelerate==1.0.1
+datasets==3.0.1
+diffusers==0.30.3
+deepspeed==0.15.2
+qwen-vl-utils==0.0.8
+numpy==1.26.4

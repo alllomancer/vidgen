@@ -17,6 +17,8 @@ assert hps.REVISION == "4f81e3e09edd82fe3c5f636444c721b592a735ca" and hps.REPO =
 assert hps.BASE_REVISION == "eed13092ef92e448dd6875b2a00151bd3f7db0ac" and hps.BASE_REPO == "Qwen/Qwen2-VL-7B-Instruct"
 reqs = open(hps.REQUIREMENTS).read()
 assert "hpsv3==1.0.0" in reqs and "transformers==4.45.2" in reqs and "torch==2.9.0+cu128" in reqs
+for pin in ("matplotlib==", "tensorboard==", "trl==0.11.4", "peft==", "deepspeed=="):  # its import chain needs them
+    assert pin in reqs, pin
 template = open(hps.CONFIG_TEMPLATE).read()
 assert "disable_flash_attn2: True" in template and 'model_name_or_path: "__BASE_MODEL__"' in template
 

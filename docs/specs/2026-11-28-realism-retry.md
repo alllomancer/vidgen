@@ -119,4 +119,10 @@ trained on human preferences, reports more realistic colour, light and fewer art
   the model mirror (`models/hpsv3/*`, `models/qwen2-vl-7b/*`) or Hugging Face. If it fails, the round's first render is
   checked and the loop goes on. `REALISM_SCORER=none` in `/etc/ai-video.env` checks every render (one per round).
 - Unchecked renders are listed with their HPSv3 score ("not checked, another render of this prompt won").
-- Open: pin hpsv3's transitive requirements from `pip freeze` after the first install on the box (Needs live check).
+- The runners upload every render to the same names (photo_1.png, video.mp4), so the scorer and the critic judge each
+  render through its own `attempt_<n>_*` copies (the first version judged the round's last render three times).
+- If the scorer fails, the round's first render is checked and the run continues with one render per round.
+- hpsv3's import chain needs matplotlib and tensorboard (not in its requirements) and a trl that works with
+  transformers 4.45.2: pinned to late-2024 releases in `hpsv3_requirements.txt`. Open: confirm the venv imports
+  (`/opt/hpsv3-venv/bin/python -c "from hpsv3 import HPSv3RewardInferencer"`) on the box and pin the rest from
+  `pip freeze` (Needs live check).

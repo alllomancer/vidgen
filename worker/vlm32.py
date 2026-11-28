@@ -66,6 +66,7 @@ def critic(steps, progress=lambda msg: None):
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.wait()  # its GPU memory is free only once it is gone
     try:
         with open(req["result"]) as f:
             result = json.load(f)

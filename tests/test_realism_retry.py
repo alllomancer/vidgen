@@ -168,12 +168,47 @@ assert out["realism_retry"]["stopped"] == rc.SKIPPED and len(hps_calls) == 1 and
 run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened = scorer_fakes([], [6, 0])
 out = rc.retry("photos", dict(params, realism_retries=25), run, check, copy, progress.append, seeds,
                pictures=pictures, hps=lambda items: (_ for _ in ()).throw(RuntimeError("no venv")), screen=screen)
-assert checked == [100, 100] and out["realism_retry"]["stopped"] == "score 0" and out["realism"]["score"] == 0  # first render = kept seed
+assert checked == [100, 103] and out["realism_retry"]["stopped"] == "score 0" and out["realism"]["score"] == 0  # then 1 per round
 # the last round is cut to the tries left
 run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened = scorer_fakes([0.5] * 5, [6, 5])
 out = rc.retry("photos", dict(params, realism_retries=5), run, check, copy, progress.append, seeds,
                pictures=pictures, hps=hps, screen=screen)
 assert out["realism_retry"]["tries"] == 5 and [len(c) for c in hps_calls] == [3, 2]
+
+# ---- the runners upload to fixed names, so each render overwrites the last: the scorer and the critic must judge
+# each render's own copy (they judged the last render three times, seen in review 2026-11-28)
+store, made_n = {}, [0]
+def run_fixed(p):
+    made_n[0] += 1
+    store["outputs/m/j/photo_1.png"] = f"render {made_n[0]} seed {p['seed']}"  # overwritten every time
+    return {"photo_1_key": "outputs/m/j/photo_1.png", "scenes": [{"photo": 1, "text": "x"}]}
+def copy_fixed(key, name):
+    store[f"outputs/m/j/{name}"] = store[key]
+    return f"outputs/m/j/{name}"
+seen_by_scorer, seen_by_critic = [], []
+def pictures_fixed(res):
+    seen_by_scorer.append(store[res["photo_1_key"]])
+    return [res["photo_1_key"]]
+def hps_fixed(items):
+    return [{"render 1": 0.2, "render 2": 0.9, "render 3": 0.4}.get(store[i["images"][0]].split(" seed")[0], 0.0)
+            for i in items]
+def check_fixed(p, res, best=None, history=()):
+    seen_by_critic.append(store[res["photo_1_key"]])
+    return {"score": 0, "points": 0, "signs": [], "scenes": ["s"], "_images": []}
+seed_iter = iter(range(500, 600))
+out = rc.retry("photos", dict(params, realism_retries=3), run_fixed, check_fixed, copy_fixed, progress.append,
+               lambda: next(seed_iter), pictures=pictures_fixed, hps=hps_fixed, screen=lambda paths: False)
+assert seen_by_scorer == ["render 1 seed 500", "render 2 seed 501", "render 3 seed 502"], seen_by_scorer
+assert seen_by_critic == ["render 2 seed 501"], "the critic sees the render the scorer picked"
+assert store[out["photo_1_key"]] == "render 2 seed 501" and out["realism_retry"]["best_try"] == 2
+
+# ---- the scorer failing once: one render per round from then on (no wasted renders)
+run, check, copy, seeds, runs, checked, hps, hps_calls, pictures, screen, screened = scorer_fakes([], [6, 5, 4])
+out = rc.retry("photos", dict(params, realism_retries=5), run, check, copy, progress.append, seeds,
+               pictures=pictures, hps=lambda items: (_ for _ in ()).throw(RuntimeError("ImportError: tensorboard")),
+               screen=screen)
+assert len(runs) == 5 and len(checked) == 3, (len(runs), checked)  # round 1: 3 renders, then 1 + 1
+assert "rounds_of" not in out["realism_retry"]
 
 # ---- a render failing on a later try keeps the best so far; on try 1 it fails the job
 run, check_one, copy, seeds, runs, copies = fake("photos", [5, 3, 9])

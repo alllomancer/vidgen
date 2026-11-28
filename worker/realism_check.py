@@ -531,9 +531,11 @@ def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda 
                 files[f"attempt_{n}_key"] = copies[MAIN_KEY[job_type]]
             attempt = {"try": n, "score": None, "signs": [], "prompt": _used_prompt(job_type, p, result), "seed": p["seed"]}
             attempts.append(attempt)
-            made.append({"p": p, "result": result, "copies": copies, "attempt": attempt})
-        if failed and not made:
-            stopped = failed
+            # the runners upload to fixed names (photo_1.png, video.mp4), so the next render overwrites this one: from
+            # here on it is judged by its own copies
+            made.append({"p": p, "result": dict(result, **copies), "copies": copies, "attempt": attempt})
+        if failed and (not made or (failed == "cancelled" and best is not None)):
+            stopped = failed  # a cancel / time-out stops now: no scorer or critic load for a partial round
             break
         # the scorer picks which of the round's renders the critic sees (sexual content is screened out first)
         pick, scores = 0, None
@@ -544,7 +546,7 @@ def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda 
                     stopped = SKIPPED
                     if best is None:
                         best = {"score": None, "verdict": {"skipped": SKIPPED, "checked": job_type, "note": NOTE},
-                                "result": dict(made[0]["result"], **made[0]["copies"]), "try": made[0]["attempt"]["try"],
+                                "result": made[0]["result"], "try": made[0]["attempt"]["try"],
                                 "images": [], "seed": made[0]["p"]["seed"]}
                     break
                 label(f"try {n}/{tries} · ")
@@ -552,13 +554,14 @@ def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda 
                 for m, sc in zip(made, scores):
                     m["attempt"]["hps"] = round(sc, 3)
                 pick = max(range(len(made)), key=lambda k: scores[k])
-            except Exception as e:  # noqa: BLE001 - no scorer this round: the first render is checked
+            except Exception as e:  # noqa: BLE001 - no scorer: this round's first render is checked, then one per round
                 if type(e).__name__ == "JobCancelled":
                     if best is not None:
                         stopped = "cancelled"
                         break
                     raise
                 print(json.dumps({"event": "hps_failed", "error": str(e)[:300]}), flush=True)
+                per_round, patience, since = 1, PATIENCE, 0
         chosen = made[pick]
         chosen["attempt"]["picked"] = True
         try:
@@ -573,7 +576,7 @@ def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda 
                  **({"points": verdict["points"]} if isinstance(verdict.get("points"), int) else {}))
         images = verdict.pop("_images", None) or []
         entry = {"score": verdict.get("score"), "verdict": verdict, "try": a["try"], "images": images,
-                 "result": dict(chosen["result"], **chosen["copies"]), "seed": chosen["p"]["seed"],
+                 "result": chosen["result"], "seed": chosen["p"]["seed"],
                  "hps": a.get("hps")}
         if not isinstance(verdict.get("score"), int):  # skipped (sexual content) or failed: stop, keep what we have
             stopped = verdict.get("skipped") or verdict.get("error") or "the check gave no score"
@@ -584,11 +587,11 @@ def retry(job_type, params, run, check_one, copy, progress, seeds, label=lambda 
             best, since = entry, 0
         else:
             since += 1
-        if failed:
-            stopped = failed
-            break
         if best["score"] == 0:
             stopped = "score 0"
+            break
+        if failed:
+            stopped = failed
             break
         if since >= patience:
             stopped = (f"no better score in {PATIENCE_ROUNDS} rounds" if per_round > 1
