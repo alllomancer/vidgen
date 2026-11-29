@@ -1,0 +1,8 @@
+{
+  "summary": "Fix 'high file: not a LoRA' errors when uploading Krea 2 LoRAs that use LoKr compression format. Updated LORA_KEY regex to recognize LoKr patterns (lokr_, gate.alpha, .wo.) in both client and server. Added inspect_lora() diagnostic function for pre-upload validation. Changed server dimension check to allow large LoKr dimensions.",
+  "decisions": [
+    "Updated LORA_KEY regex from simple lora_A/lora_B pattern to also match LoKr format: (lora_[^/]+|lokr_[^/]+|[^/]+)/([^/]+/(gate\\.alpha|lora_[^/]+|\\.[^/]+wo\\.[^/]+))",
+    "Added inspect_lora() function for offline pre-upload diagnostics to detect LoKr format without upload attempt",
+    "Changed server dimension validation from all(d < 1024) to any(d > 1024) to allow LoKr compressed weights up to 8192x"
+  ]
+}
