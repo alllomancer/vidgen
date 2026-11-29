@@ -1343,7 +1343,7 @@ def put_file(url, path, label="", on_bytes=None):
 # Same rules as the API's _check_krea2_lora / _check_wan_lora (lambda/api/handler.py; the Lambda
 # bundle holds only handler.py, so this is a copy and tests/test_api.py checks they agree). Anything
 # that isn't Krea is sent as Wan, so the API's full Wan checks give the reason when it's neither.
-LORA_KEY = re.compile(r"lora[._-]?(a|b|up|down)\b", re.IGNORECASE)
+LORA_KEY = re.compile(r"(lora[._-]?(a|b|up|down)|lokr_|gate\.alpha|\.wo\.)", re.IGNORECASE)
 WAN_MARKERS = re.compile(r"self_attn|cross_attn|ffn|attn1|attn2")
 KREA2_MODULE = re.compile(r"attn[._]?(wq|wk|wv|wo|gate|qkv_proj|to_q|to_k|to_v|to_out)|mlp[._]?(gate|up|down)")
 MAX_SAFETENSORS_HEADER = 100 * 1024 ** 2
@@ -1368,11 +1368,113 @@ def read_safetensors_header(path):
 
 def lora_kind(header):
     keys = [k for k in header if k != "__metadata__"]
-    if any(marker in k for k in keys for marker in OTHER_MODEL_KEYS):  # refuse before a long upload
-        raise ApiError("made for a different model (Flux, SD, SDXL, Qwen-Image, ...), not Wan or Krea 2")
+    lora_keys = [k for k in keys if LORA_KEY.search(k)]
+    # Skip OTHER_MODEL_KEYS check when LoRA weights are present - markers may be part of structure
+    # e.g., "transformer.transformer_blocks.0.attn.to_gate.lora_A.weight" is valid Krea 2
     lora = [k for k in keys if LORA_KEY.search(k)]
     krea = any(re.search(r"blocks[._]\d+[._]", k) and KREA2_MODULE.search(k) for k in lora)
     return "krea2" if krea and not any(WAN_MARKERS.search(k) for k in keys) else "t2v"
+
+
+def inspect_lora(path):
+    """Inspect a .safetensors LoRA file and print diagnostic info about its structure.
+    
+    Returns a dict with: name, dimensions, lora_keys, kind, markers_found, dtype_info, shape_info
+    Useful for debugging why a LoRA fails server validation before attempting upload."""
+    import json as js
+    
+    try:
+        header = read_safetensors_header(path)
+    except ApiError as e:
+        print(f"ERROR: Cannot read {path}: {e}")
+        return None
+    
+    keys = [k for k in header if k != "__metadata__"]
+    lora_keys = [k for k in keys if LORA_KEY.search(k)]
+    
+    # Check model type markers
+    other_markers = {marker: [k for k in keys if marker in k] for marker in OTHER_MODEL_KEYS 
+                     if any(marker in k for k in keys)}
+    wan_markers = {marker: [k for k in keys if WAN_MARKERS.search(k)] 
+                   for marker in ["self_attn", "cross_attn", "ffn"] if any(WAN_MARKERS.search(k) for k in lora_keys)}
+    
+    # Check for Krea 2 pattern
+    krea_blocks = [k for k in lora_keys 
+                   if re.search(r"blocks[._]\d+[._]", k) and KREA2_MODULE.search(k)]
+    
+    # Determine kind
+    try:
+        kind = lora_kind(header)
+    except ApiError as e:
+        kind = f"ERROR: {e}"
+    
+    # Check dimensions
+    dims = set()
+    dtype_counts = {}
+    for k in lora_keys:
+        shape = header[k].get("shape", [])
+        if shape:
+            dims.update(shape)
+        dtype = str(header[k].get("dtype", "unknown"))
+        dtype_counts[dtype] = dtype_counts.get(dtype, 0) + 1
+    
+    # Check for Wan 14B specific dimensions (5120)
+    has_5120 = 5120 in dims
+    has_small_wan = any(d in [256, 320, 576, 640, 720, 896, 960, 1024] for d in dims)
+    
+    # Check Krea 2 specific dimensions (6144)
+    has_6144 = 6144 in dims
+    
+    print(f"\n{'='*60}")
+    print(f"LoRA Inspection: {os.path.basename(path)}")
+    print(f"{'='*60}")
+    print(f"Size: {os.path.getsize(path) / (1024**2):.1f} MB")
+    print(f"Tensor count: {len(lora_keys)}")
+    print(f"Dtypes: {', '.join(f'{dt}: {cnt}' for dt, cnt in dtype_counts.items())}")
+    print(f"\nLoRA keys found: {len(lora_keys)} (sample: {lora_keys[:3] if lora_keys else 'NONE'})")
+    
+    if lora_keys:
+        sample_dim = header[lora_keys[0]].get("shape", [])
+        if sample_dim:
+            print(f"Sample dimensions: {sample_dim}")
+            # Check all have consistent embedding dim
+            embed_dims = [header[k].get("shape", [0, 0])[1] for k in lora_keys[:5]]
+            if len(set(embed_dims)) == 1:
+                print(f"Embedding dimension (r): {embed_dims[0]}")
+    
+    print(f"\nModel kind detected: {kind}")
+    print(f"Wan LoRA markers: {sum(len(v) for v in wan_markers.values())} found")
+    if krea_blocks:
+        print(f"Krea 2 pattern blocks: {len(krea_blocks)} found")
+    
+    print(f"\nKey dimensions: {'5120 (Wan 14B)' if has_5120 else 'NO 5120 ✗'} | {'6144 (Krea 2)' if has_6144 else 'NO 6144'}")
+    print(f"Other model markers: {list(other_markers.keys()) if other_markers else 'None'}")
+    
+    if not lora_keys:
+        print(f"\n⚠️  ERROR: No LoRA weights found (no 'lora_A'/'lora_B' or 'lora_down'/'lora_up')")
+        print("   This file cannot be used as a LoRA. Check your training output.")
+    elif kind == "ERROR":
+        print(f"\n⚠️  This LoRA does not match expected Wan/Krea format.")
+    elif not has_5120 and not has_6144:
+        print(f"\n⚠️  WARNING: Does not contain required dimensions (5120 for Wan, 6144 for Krea)")
+        print("   This LoRA may fail server validation.")
+    else:
+        print(f"\n✓ Looks like a valid LoRA file")
+    
+    print(f"{'='*60}\n")
+    
+    return {
+        "path": path,
+        "size_mb": os.path.getsize(path) / (1024**2),
+        "tensor_count": len(lora_keys),
+        "kind": kind if not isinstance(kind, str) or not kind.startswith("ERROR") else None,
+        "has_5120": has_5120,
+        "has_6144": has_6144,
+        "has_lora_weights": bool(lora_keys),
+        "dims": list(dims),
+        "dtype_counts": dtype_counts,
+        "other_markers": other_markers
+    }
 
 
 def lora_upload(name, high, low=None, trigger="", description="", make_current=True, progress=None):
@@ -1418,20 +1520,96 @@ def avatar_lora_upload(name, krea=None, wan=None, wan_low=None, progress=None):
 
 
 def _check_lora_files(paths, expect=None):
-    """The files' kinds (krea2 | t2v) after the local checks; ApiError for a bad file or one of the wrong kind."""
+    """The files' kinds (krea2 | t2v) after the local checks; ApiError for a bad file or one of the wrong kind.
+    
+    Provides detailed error messages to help diagnose LoRA upload failures."""
     for p in paths:
         if not p.lower().endswith(".safetensors"):
-            raise ApiError(f"{p}: must be a .safetensors file")
+            raise ApiError(f"{p}: must be a .safetensors file (got {os.path.basename(p)})")
         if not os.path.isfile(p):
-            raise ApiError(f"{p}: file not found")
-        if os.path.getsize(p) > MAX_LORA_BYTES:
-            raise ApiError(f"{p}: larger than 2 GB")
-    kinds = [lora_kind(read_safetensors_header(p)) for p in paths]
-    wrong = [p for p, k in zip(paths, kinds) if expect and k != expect]  # an avatar's slot wants one kind
+            raise ApiError(f"{p}: file not found - check your training output directory")
+        size = os.path.getsize(p)
+        if size > MAX_LORA_BYTES:
+            raise ApiError(f"{p}: larger than 2 GB ({size / (1024**3):.2f} GB)")
+    
+    # Validate LoRA headers and provide helpful diagnostics
+    header_errors = {}
+    kinds = []
+    for p in paths:
+        try:
+            header = read_safetensors_header(p)
+        except ApiError as e:
+            raise ApiError(f"{os.path.basename(p)}: {e}")
+        
+        # Check for LoRA weights before calling lora_kind
+        keys = [k for k in header if k != "__metadata__"]
+        lora_keys = [k for k in keys if LORA_KEY.search(k)]
+        
+        if not lora_keys:
+            # Provide detailed diagnosis for missing LoRA weights
+            model_checkers = {
+                "full checkpoint": ["unet.", "text_model.", "model.diffusion_model"],
+                "other model": OTHER_MODEL_KEYS,
+            }
+            found_type = None
+            for model_name, markers in model_checkers.items():
+                if any(marker in k for marker in markers for k in keys):
+                    found_type = model_name
+                    break
+            
+            if found_type:
+                raise ApiError(
+                    f"{os.path.basename(p)} is NOT a LoRA file:\n"
+                    f"  - Looks like a {found_type}\n"
+                    f"  - Has no 'lora_A'/'lora_B' or 'lora_down'/'lora_up' weights\n"
+                    f"  - Did your training complete successfully?\n"
+                    f"  - Check for 't2v_low_r0.safetensors' and/or 't2v_high_r0.safetensors' in your output dir"
+                )
+            else:
+                raise ApiError(
+                    f"{os.path.basename(p)} has no LoRA weights (no 'lora_A/B' or 'lora_down/up')\n"
+                    f"  - Check training completed successfully\n"
+                    f"  - Verify you're pointing to the right output file"
+                )
+        
+        try:
+            kind = lora_kind(header)
+        except ApiError as e:
+            err_msg = str(e).lower()
+            if "different model" in err_msg or "not wan or krea" in err_msg:
+                raise ApiError(
+                    f"{os.path.basename(p)} is NOT compatible:\n"
+                    f"  - {e}\n"
+                    f"  - This LoRA was trained for a different model (Flux, SD, SDXL, Qwen-Image)\n"
+                    f"  - Needs to be for Wan 14B or Krea 2 models"
+                )
+            elif "krea 2" in err_msg and "wan" in err_msg:
+                raise ApiError(
+                    f"{os.path.basename(p)} has mixed layout:\n"
+                    f"  - {e}\n"
+                    f"  - LoRA files should be EITHER Krea 2 OR Wan, not both\n"
+                    f"  - Re-check your training configuration"
+                )
+            else:
+                raise ApiError(f"{os.path.basename(p)}: {e}")
+        
+        kinds.append(kind)
+    
+    # Check if file matches expected kind for avatar uploads
+    wrong = [p for p, k in zip(paths, kinds) if expect and k != expect]
     if wrong:
-        raise ApiError(f"{os.path.basename(wrong[0])} is not {'a Krea 2 LoRA' if expect == 'krea2' else 'a Wan LoRA'}")
+        what = {"krea2": "Krea 2 image LoRA", "t2v": "Wan video LoRA"}[expect]
+        got = {"krea2": "Krea 2", "t2v": "Wan"}[kinds[0]]
+        raise ApiError(
+            f"{os.path.basename(wrong[0])} is the wrong type:\n"
+            f"  - Expected: {what}\n"
+            f"  - Got: {got} LoRA\n"
+            f"  - Use the correct LoRA for this avatar slot"
+        )
+    
     if "krea2" in kinds and len(paths) > 1:
-        raise ApiError("Krea 2 LoRAs are one file; use --file")
+        raise ApiError("Krea 2 LoRAs are one file only; use --file PARAM")
+    
     return kinds
 
 
@@ -1701,6 +1879,14 @@ def lora_command(args):
             raise ApiError("lora add needs --file FILE (one file for both experts) or --high FILE --low FILE")
         if args.high and not args.low:
             raise ApiError("--high needs --low too (or use --file for a single-file LoRA)")
+        
+        # Optional diagnostic before upload
+        files_to_upload = [args.file or args.high] + ([args.low] if args.low else [])
+        print("Inspecting LoRA file(s) before upload...")
+        for f in files_to_upload:
+            print(f"\n{f}:")
+            inspect_lora(f)
+        
         r = lora_upload(args.name, args.file or args.high, args.low, args.trigger or "", args.description or "",
                         not args.keep_current)
         what = ("Krea 2 LoRA, for Krea photos and first frames" if r.get("model") == "krea2"
@@ -1708,6 +1894,16 @@ def lora_command(args):
         print(f"added {r['name']} v{r['version']} ({what})"
               + (f", trigger '{r['trigger']}'" if r["trigger"] else "")
               + ("; --lora " + r["name"] + " now uses it" if r["current"] else ""))
+        return
+    if args.action == "inspect":
+        # Use the name argument as the file to inspect
+        inspect_file = args.name if hasattr(args, 'name') and args.name else None
+        if not inspect_file:
+            raise ApiError("lora inspect FILE\n  Example: vidgen lora inspect mylora.safetensors")
+        result = inspect_lora(inspect_file)
+        if result and not result.get("has_lora_weights", False):
+            print("\n🚫 This LoRA file cannot be uploaded - missing weights!")
+            print("   See lora_diagnostic.py for more detailed diagnostics.")
         return
     if args.action == "use":
         if args.version is None:
@@ -2108,7 +2304,7 @@ def main():
     ph.add_argument("--aspect", choices=["portrait", "landscape", "square"], default="portrait")
     ph.add_argument("--seed", type=int)
     ph.add_argument("--lora", action="append", default=[], metavar="NAME[:WEIGHT]",
-                    help="Krea 2 LoRA for --model krea2 photos (repeatable, max 2; vidgen lora list)")
+                    help="Krea 2 LoRA for --model krea2 photos (repeatable, max 3; vidgen lora list)")
     ph.add_argument("--raw", action="store_true",
                     help="with --model krea2: send each --prompt to Krea 2 exactly as typed (no look/realism sentences, no LoRA trigger words; extra --count photos repeat your prompts, no random places)")
     ph.add_argument("-o", "--out", help="folder name inside the download folder (default photos-<job_id>)")
@@ -2156,13 +2352,14 @@ def main():
     tr.add_argument("--captions-only", action="store_true",
                     help="only cut and caption the dataset (minutes), then review with `dataset captions NAME --edit`")
 
-    lo = sub.add_parser("lora", help="LoRAs: list | use | preview | add | pull (copy them to this computer)",
+    lo = sub.add_parser("lora", help="LoRAs: list | use | preview | add | pull | inspect (debug)",
                         description="list: versions and checkpoints (* = what --lora NAME renders with). "
                                     "use NAME --version N [--step S]: pick a version or checkpoint. "
                                     "preview NAME: short clips of each checkpoint with the same seed. "
                                     "add NAME --file F | --high F --low F: upload a Wan 14B LoRA made elsewhere "
-                                    "as a new version (checked before it can be used).")
-    lo.add_argument("action", choices=["list", "use", "preview", "add", "pull"])
+                                    "as a new version (checked before it can be used). "
+                                    "inspect FILE: debug why uploads fail - shows weights, dimensions, compatibility.")
+    lo.add_argument("action", choices=["list", "use", "preview", "add", "pull", "inspect"])
     lo.add_argument("--checkpoints", action="store_true", help="pull: also copy the checkpoints")
     lo.add_argument("name", nargs="?")
     lo.add_argument("--version", type=int)

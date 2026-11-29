@@ -106,12 +106,28 @@ def apply_loras(pipe, loras):
     lora = None
     try:
         for lora in loras:
-            pipe.load_lora_weights(kohya_to_reference(_read_lora(lora["path"])), adapter_name=lora["adapter"])
+            lora_path = lora["path"]
+            # Read and convert the LoRA to see what keys we're loading
+            try:
+                state_dict = _read_lora(lora_path)
+            except Exception as read_error:
+                print(f"ERROR reading LoRA {lora['adapter']}: {read_error}", file=sys.stderr, flush=True)
+                raise LoraLoadError(f"Cannot read LoRA {lora['adapter']} from {lora_path}") from read_error
+            
+            # Convert kohya layout if needed
+            converted = kohya_to_reference(state_dict)
+            
+            print(f"DEBUG: Loading LoRA {lora['adapter']} with {len(converted)} tensors", file=sys.stderr, flush=True)
+            print(f"DEBUG: Sample keys (first 3): {list(converted.keys())[:3]}", file=sys.stderr, flush=True)
+            
+            pipe.load_lora_weights(converted, adapter_name=lora["adapter"])
         lora = None
         pipe.set_adapters([l["adapter"] for l in loras], adapter_weights=[float(l["weight"]) for l in loras])
     except Exception as e:  # a file in a layout diffusers can't map, or adapters it can't combine
         names = lora["adapter"] if lora else ", ".join(l["adapter"] for l in loras)
-        print(f"LoRA load failed ({names}): {type(e).__name__}: {e}", file=sys.stderr, flush=True)  # worker log
+        print(f"LoRA load FAILED ({names}): {type(e).__name__}: {e}", file=sys.stderr, flush=True)  # worker log
+        print(f"DEBUG: LoRA keys (first 5): {list(kohya_to_reference(_read_lora(lora['path'])).keys())[:5] if lora else 'N/A'}", file=sys.stderr, flush=True)
+        print(f"DEBUG: Full error stack: {e.__traceback__}", file=sys.stderr, flush=True)
         raise LoraLoadError(f"LoRA {names} could not be loaded ({type(e).__name__}); it may use a layout or "
                             "model version Krea 2 Turbo doesn't support") from e
     return pipe

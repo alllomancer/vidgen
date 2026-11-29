@@ -211,6 +211,7 @@ form:not(.krea) .krea-text { display: none !important; }
       <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:8px">
         <button id="wake" class="primary">Wake GPU</button>
         <button id="restart-worker" title="Restarts the render worker between jobs, so it pulls the latest worker code. A render in progress finishes first. Only while the machine is running" disabled>Restart worker</button>
+        <button id="fetch-logs" title="Request and download recent worker logs to diagnose LoRA loading issues or other errors" disabled>Push & Fetch logs</button>
       </div>
     </section>
     <section class="card" aria-labelledby="trainer-h">
@@ -722,6 +723,7 @@ async function loadStatus() {
     for (const el of [$("state-pill"), $("hdr-state")]) { el.className = `pill s-${st}`; el.textContent = st; }
     $("wake").disabled = st === "running" || st === "pending";
     $("restart-worker").disabled = st !== "running";
+    $("fetch-logs").disabled = st !== "running";
     // How ready the render machine is to take a job: a percent and one line (from the API).
     const rd = s.readiness;
     $("ready").hidden = !rd;
@@ -762,6 +764,32 @@ $("restart-worker").onclick = async () => {
   try { const r = await api("POST", "/api/worker/restart"); toast(r.note || "Worker restart requested"); }
   catch (e) { showError(e.message); }
   loadStatus();
+};
+$("fetch-logs").onclick = async () => {
+  if (!confirm("Request logs from the render machine? It will upload them to the server and then download the last 100 lines.")) return;
+  $("fetch-logs").disabled = true;
+  try {
+    toast("Requesting logs from worker...");
+    const pushR = await api("POST", "/api/worker/logs");
+    if (!pushR.ok) throw new Error(pushR.error || "Failed to request logs");
+    
+    // Wait a moment for worker to process the request
+    await new Promise(r => setTimeout(r, 2000));
+    
+    const r = await api("GET", "/api/logs?lines=100");
+    if (!r.ok) throw new Error(r.error || "Failed to fetch logs");
+    
+    const logText = r.log_lines?.join("\n") || "(no logs available)";
+    const blob = new Blob([logText], {type: "text/plain"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `worker-logs-${new Date().toISOString().slice(0,10)}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast(`Downloaded ${r.total_lines || 0} log lines`);
+  } catch (e) { showError(e.message); }
+  $("fetch-logs").disabled = false;
 };
 $("wake").onclick = async () => {
   $("wake").disabled = true;
@@ -1638,8 +1666,8 @@ $("avatars").onclick = async e => {
   } catch (err) { showError(err.message); }
   finally { b.disabled = false; }
 };
-// Several LoRAs per job: one row each (LoRA + weight). The API takes up to 2 Wan and 2 Krea 2 LoRAs per job
-// (1 more Krea 2 LoRA when an avatar's own Krea LoRA is used).
+// Several LoRAs per job: one row each (LoRA + weight). The API takes up to 2 Wan and 3 Krea 2 LoRAs per job
+// (up to 2 more when an avatar's own Krea LoRA is used).
 const MAX_LORA_ROWS = 4;
 function loraOptionsHtml() {
   const opts = [`<option value="">none</option>`];
@@ -1688,10 +1716,10 @@ function collectLoras(f, avatarLora) {
     count[opt.dataset.model] = (count[opt.dataset.model] || 0) + 1;
     out.push({name: sel.value, weight: num(row.querySelector(".lora-weight").value) ?? 1});
   }
-  const kreaMax = avatarLora ? 1 : 2;
+  const kreaMax = avatarLora ? 2 : 3;
   if (count.t2v > 2) throw new Error("At most 2 Wan LoRAs per job");
-  if (count.krea2 > kreaMax) throw new Error(avatarLora ? "With the avatar's Krea LoRA, add at most 1 more Krea 2 LoRA"
-                                                        : "At most 2 Krea 2 LoRAs per job");
+  if (count.krea2 > kreaMax) throw new Error(avatarLora ? "With the avatar's Krea LoRA, add at most 2 more Krea 2 LoRAs"
+                                                        : "At most 3 Krea 2 LoRAs per job");
   return out;
 }
 function syncLoraOptions(f) {

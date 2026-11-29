@@ -92,6 +92,8 @@ ExecStartPre=/bin/sh -c 'aws s3 cp s3://${bucket}/code/authorized_keys /home/ubu
 ExecStartPre=/opt/ai-video/venv/bin/pip install -q -r /opt/ai-video/worker/requirements.txt
 ExecStart=/opt/ai-video/venv/bin/python -u /opt/ai-video/worker/worker.py
 WorkingDirectory=/opt/ai-video/worker
+StandardOutput=append:/var/log/ai-video-worker.log
+StandardError=append:/var/log/ai-video-worker.log
 Restart=on-failure
 RestartSec=10
 
@@ -102,3 +104,15 @@ EOF
 ready 96 "First boot: starting the worker"
 systemctl daemon-reload
 systemctl enable --now ai-video-worker.service
+
+# Enable cron service for log syncs
+mkdir -p /etc/systemd/system-cron.d
+echo "user-system-units=crond.service" > /etc/systemd/cron.conf
+systemctl enable crond 2>/dev/null || true
+systemctl start crond 2>/dev/null || true
+
+# Sync worker logs to S3 every minute for remote access
+(crontab -l 2>/dev/null || true; echo "* * * * * root /opt/ai-video/venv/bin/python /opt/ai-video/worker/sync_logs.py >/dev/null 2>&1") | crontab -
+
+# Also add a manual trigger endpoint via SSH command
+echo 'alias push-worker-logs="ssh render '\''cd /opt/ai-video/worker && /opt/ai-video/venv/bin/python sync_logs.py'\''"' >> ~/.bashrc

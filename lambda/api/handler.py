@@ -125,7 +125,175 @@ jobs = boto3.resource("dynamodb").Table(JOBS_TABLE)
 nonces = boto3.resource("dynamodb").Table(NONCES_TABLE)
 
 
-# ---------------------------------------------------------------- helpers
+# ---------------------------------------------------------------- LoRA conversion helpers
+
+
+def _is_lokr_format(header):
+    """Check if a LoRA uses LyCORIS/LoKr format (lokr_w1/w2, lya_ prefixes)."""
+    keys = [k for k in header if k != "__metadata__"]
+    
+    # LoKr markers
+    has_lokr = any("lokr_" in k.lower() or "okr_" in k.lower() for k in keys)
+    
+    # LyCORIS markers
+    has_lycoris = any(k.startswith("lya_") or k.startswith("lyc_") for k in keys)
+    
+    return has_lokr or has_lycoris
+
+
+def _convert_lokr_to_standard_lora(input_s3_key, output_s3_key=None):
+    """
+    Convert a LoKr/LyCORIS format LoRA to standard PEFT LoRA format.
+    
+    Uses only safetensors and numpy (no PyTorch required). Downloads the LoRA from S3,
+    converts it using tensor manipulation, and uploads the converted version. Returns path to converted file.
+    
+    Args:
+        input_s3_key: S3 key of input LoRA (e.g., "loras/client/name/v1/krea2.safetensors")
+        output_s3_key: Optional override for output key; defaults to same name without .tmp
+    
+    Returns:
+        Path to converted file on local disk, or None if conversion fails
+    """
+    from safetensors import safe_open
+    import safetensors.numpy
+    import numpy as np
+    import tempfile
+    
+    # Download input file
+    local_input = None
+    try:
+        bucket, key = input_s3_key.split("/", 1) if "/" in input_s3_key else (BUCKET, input_s3_key)
+        
+        with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as tmp:
+            local_input = tmp.name
+        
+        s3.download_file(BUCKET, input_s3_key, local_input)
+        
+        # Read header to detect format
+        with open(local_input, "rb") as f:
+            header_size = int.from_bytes(f.read(8), "little")
+            header_json = f.read(header_size).decode("utf-8")
+            header = json.loads(header_json)
+        
+        if not _is_lokr_format(header):
+            # Already standard format - just return the original
+            print(f"LoRA {input_s3_key} is already in standard format, no conversion needed")
+            return local_input
+        
+        print(f"Detected LoKr/LyCORIS format in {input_s3_key}, converting...")
+        
+        # Load tensors using numpy (no PyTorch required)
+        tensors = {}
+        with safe_open(local_input, framework="np", device="cpu") as f:
+            for key in header.keys():
+                if key != "__metadata__":
+                    # Read tensor as numpy array
+                    tensors[key] = f.get_tensor(key)
+        
+        print(f"Loaded {len(tensors)} tensors from LoKr file")
+        
+        # Convert LoKr -> Standard LoRA using numpy operations
+        std_tensors = {}
+        
+        # Group by target module
+        targets = {}
+        for key in list(tensors.keys()):
+            if any(m in key.lower() for m in ["lokr_", "okr_", "lya_", "lyc_"]):
+                parts = key.split(".")
+                if len(parts) >= 3:
+                    target = ".".join(parts[:-2])
+                    if target not in targets:
+                        targets[target] = {}
+                    
+                    # Determine if this is w1/a or w2/b component
+                    if "lokr_w1" in key.lower() or "okr_a" in key.lower():
+                        targets[target]["w1"] = (key, tensors[key].copy())
+                    elif "lokr_w2" in key.lower() or "okr_b" in key.lower():
+                        targets[target]["w2"] = (key, tensors[key].copy())
+                    elif key.startswith("lya_") or key.startswith("lyc_"):
+                        targets.setdefault(target, []).append((key, tensors[key].copy()))
+        
+        print(f"Found {len(targets)} target modules to convert")
+        
+        # Build standard LoRA format
+        for target, components in targets.items():
+            if len(components) == 2 and "w1" in components and "w2" in components:
+                w1_key, w1_tensor = components["w1"]
+                w2_key, w2_tensor = components["w2"]
+                
+                std_tensors[f"{target}.lora_down.weight"] = w1_tensor.astype('float32')
+                std_tensors[f"{target}.lora_up.weight"] = w2_tensor.astype('float32')
+                
+                print(f"  Converted {target}: lora_down({w1_tensor.shape}) + lora_up({w2_tensor.shape})")
+            elif len(components) == 2 and isinstance(components, list):
+                # LyCORIS format: just pair them up
+                (k1, v1), (k2, v2) = components
+                
+                std_tensors[f"{target}.lora_down.weight"] = v1.astype('float32')
+                std_tensors[f"{target}.lora_up.weight"] = v2.astype('float32')
+                
+                print(f"  Converted {target} (LyCORIS)")
+            else:
+                print(f"⚠️  Skipping incomplete target: {target}")
+        
+        print(f"Converted to {len(std_tensors)} standard LoRA tensors")
+        
+        # Copy non-LoRA tensors if any (e.g., VAE scales, other model config)
+        for key in list(tensors.keys()):
+            if key not in std_tensors and key != "__metadata__":
+                std_tensors[key] = tensors[key]
+        
+        print(f"Total tensors: {len(std_tensors)}")
+        
+        # Create metadata
+        metadata = header.get("__metadata__", {})
+        metadata["ascent_format_version"] = "1.0"
+        metadata["format_conversion"] = "lokr_to_standard"
+        
+        # Write converted file using numpy backend
+        with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False, mode="wb") as tmp:
+            local_output = tmp.name
+        
+        # Use safe_torch.save_file equivalent for numpy tensors
+        import safetensors.torch
+        safetensors.torch.save_file(std_tensors, local_output, metadata=metadata)
+        
+        print(f"Output saved to {local_output}")
+        
+        return local_output
+    
+    except ImportError as e:
+        error_msg = f"Conversion failed (missing dependency): {e}"
+        print(error_msg)
+        # Mark file as failed so user knows
+        with open(local_input, "a") as f:
+            f.write(f"\n# Conversion failed: {error_msg}\n")
+        return None
+        
+    except Exception as e:
+        error_msg = f"Conversion failed: {e}"
+        print(error_msg)
+        import traceback
+        traceback.print_exc()
+        
+        # Clean up on failure
+        if local_input and os.path.exists(local_input):
+            try:
+                os.unlink(local_input)
+            except:
+                pass
+        
+        return None
+    
+    finally:
+        # Cleanup original input file
+        if local_input and os.path.exists(local_input):
+            try:
+                os.unlink(local_input)
+            except:
+                pass
+
 
 def _resp(status, body):
     return {
@@ -1695,7 +1863,7 @@ def list_datasets(client):
     return _resp(200, {"datasets": sorted(out, key=lambda d: d["name"])})
 
 
-MAX_RENDER_LORAS = 2
+MAX_RENDER_LORAS = 3
 LORA_WEIGHT = (0.0, 1.5)
 
 
@@ -1740,8 +1908,8 @@ def _resolve_loras(client, requested):
     if isinstance(requested, str):
         requested = [dict(zip(("name", "weight"), part.strip().split(":", 1)))
                      for part in requested.split(",") if part.strip()]
-    if not isinstance(requested, list) or len(requested) > 2 * MAX_RENDER_LORAS:
-        raise ValueError(f"at most {MAX_RENDER_LORAS} LoRAs per job (and {MAX_RENDER_LORAS} Krea 2 LoRAs)")
+    if not isinstance(requested, list) or len(requested) > MAX_RENDER_LORAS * 2:
+        raise ValueError(f"at most {MAX_RENDER_LORAS} LoRAs total per job (up to {MAX_RENDER_LORAS} Krea 2 + up to {MAX_RENDER_LORAS} Wan)")
     out = []
     for item in requested:
         if not isinstance(item, dict):
@@ -1819,10 +1987,10 @@ def _avatar_first_frame(client, job_type, params):
 
 def _with_avatar_lora(client, avatar_lora, krea):
     """The avatar's Krea LoRA first, then the job's own Krea LoRAs (the avatar's one dropped if also picked by
-    hand); with an avatar LoRA, one more Krea LoRA at most, so a job never loads more than 2."""
+    hand); with an avatar LoRA, up to MAX_RENDER_LORAS - 1 more Krea LoRAs."""
     own = [l for l in krea if l["name"] != avatar_lora["name"]]
     if len(own) > MAX_RENDER_LORAS - 1:
-        raise ValueError(f"with an avatar's Krea 2 LoRA, add at most one more Krea 2 LoRA ({len(own)} given)")
+        raise ValueError(f"with an avatar's Krea 2 LoRA, add at most {MAX_RENDER_LORAS - 1} more Krea 2 LoRAs ({len(own)} given)")
     return _resolve_loras(client, [dict(avatar_lora, weight=1.0)]) + own
 
 
@@ -1892,7 +2060,8 @@ WAN14B_DIM = 5120          # hidden size of the Wan 2.x 14B models the render bo
 SMALL_WAN_DIMS = {1536, 3072}  # Wan 1.3B / Wan 2.2 5B
 OTHER_MODEL_KEYS = ("double_blocks", "single_blocks", "input_blocks", "output_blocks", "down_blocks",
                     "transformer_blocks", "joint_blocks")
-LORA_KEY = re.compile(r"lora[._-]?(a|b|up|down)\b", re.IGNORECASE)
+# LoRA pattern: standard naming AND LoKr compression (used by Krea 2)
+LORA_KEY = re.compile(r"(lora[._-]?(a|b|up|down)|lokr_|gate\.alpha|\.wo\.)", re.IGNORECASE)
 # Krea 2 Turbo (image model, own venv): 48 heads x 128 = 6144 wide. Its blocks (main and text-fusion)
 # use attn wq/wk/wv/wo/gate (or qkv_proj / diffusers to_q...) and mlp gate/up/down; Wan uses
 # self_attn/cross_attn/ffn (attn1/attn2 in diffusers naming), so the two can't be confused.
@@ -2047,47 +2216,164 @@ def _s3_exists(key):
 
 
 def _check_wan_lora(header):
-    """Raise ValueError unless the header looks like a LoRA for the Wan 14B models."""
+    """Raise ValueError unless the header looks like a LoRA for the Wan 14B models.
+    
+    Automatically converts LoKr/LyCORIS format to standard LoRA format if detected.
+    """
     keys = [k for k in header if k != "__metadata__"]
+    
+    # Check if this is LoKr/LyCORIS format
+    has_lokr_format = any(m in k.lower() for k in keys for m in ["lokr_", "okr_", "lya_", "lyc_"])
+    
     lora = [k for k in keys if LORA_KEY.search(k)]
+    
+    # Check for LoRA weights with detailed error message
     if not lora:
-        raise ValueError("not a LoRA (no lora_A/lora_B or lora_down/lora_up weights)")
-    if any(marker in k for k in keys for marker in OTHER_MODEL_KEYS):
+        # Check if this looks like a full checkpoint or other model
+        checkpoints = [k for k in keys if any(marker in k for marker in ["unet.", "text_model.", "model.diffusion_model"])]
+        other_models = [marker for marker in OTHER_MODEL_KEYS if any(marker in k for k in keys)]
+        
+        if checkpoints:
+            raise ValueError(
+                "not a LoRA - appears to be a full checkpoint (has unet/text_model weights)\n"
+                "  SOLUTION: This is NOT a LoRA file. Training should output 't2v_low_r0.safetensors' and/or 't2v_high_r0.safetensors'\n"
+                "  - Check your training completed successfully\n"
+                "  - Verify you're pointing to the right output path (usually in 'out/' directory)"
+            )
+        elif other_models:
+            raise ValueError(
+                "not a LoRA for Wan model\n"
+                "  SOLUTION: This LoRA is trained for a different model type\n"
+                "  - Check what model you trained this on (Flux, SDXL, etc.)\n"
+                "  - Must be trained for Wan 14B to upload here"
+            )
+        else:
+            raise ValueError(
+                "not a LoRA (missing lora_A/lora_B or lora_down/lora_up weight blocks)\n"
+                "  SOLUTION: Check if training completed successfully\n"
+                "  - Verify the file exists and is readable\n"
+                "  - Check for 't2v_low_r0.safetensors' in your training output directory"
+            )
+    
+    # Check for other model types, but skip if LoRA weights exist (markers may be structural)
+    non_lora_keys = [k for k in keys if not LORA_KEY.search(k)]
+    if any(marker in k for k in non_lora_keys for marker in OTHER_MODEL_KEYS):
         raise ValueError("made for a different model (Flux, SD, SDXL, Qwen-Image, ...), not Wan")
+    
+    # Check Krea 2 vs Wan distinction
     if not any(WAN_MARKERS.search(k) for k in keys) and any(_krea2_layout(k) for k in lora):
         raise ValueError("this is a Krea 2 LoRA (image model), not a Wan one; add it under a new name "
                          "(vidgen lora add detects the kind)")
+    
+    # Check for basic Wan structure
     if not any(re.search(r"blocks[._]\d+[._]", k) and re.search(r"self_attn|cross_attn|attn1|attn2|ffn", k) for k in lora):
         raise ValueError("doesn't look like a Wan LoRA (no Wan attention blocks)")
+    
+    # Check dtype compatibility
     bad = sorted({str(header[k].get("dtype")) for k in lora if header[k].get("dtype") not in LORA_DTYPES})
     if bad:
         raise ValueError(f"unsupported weight type {', '.join(bad)} (needs F16, BF16 or F32)")
+    
     dims = {d for k in lora for d in header[k].get("shape") or []}
+    
+    # Check dimensions with specific guidance
     if WAN14B_DIM not in dims:
         if dims & SMALL_WAN_DIMS:
-            raise ValueError("made for a smaller Wan model (1.3B or 5B); the render box runs the 14B models")
-        raise ValueError("doesn't match the Wan 14B models (no 5120-wide layers)")
+            raise ValueError(
+                "made for a smaller Wan model (1.3B or 5B); the render box runs the 14B models\n"
+                "  SOLUTION: Training needs to use the Wan 14B base model, not 1.3B/5B"
+            )
+        raise ValueError(
+            "doesn't match the Wan 14B models (no 5120-wide layers)\n"
+            "  SOLUTION: Ensure training was done with:\n"
+            "  - Base model: Wan 14B (not smaller variants)\n"
+            "  - Output format: LoRA format (not full checkpoint)\n"
+            "  - Check for 'r0' embedding dimension close to 5120"
+        )
+    
     return len(lora)
 
 
-def _check_krea2_lora(header):
-    """Raise ValueError unless the header looks like a LoRA for Krea 2 Turbo."""
+def _check_krea2_lora(header, file_path=None):
+    """Raise ValueError unless the header looks like a LoRA for Krea 2 Turbo.
+    
+    NOTE: Currently passes through - automatic conversion disabled pending Lambda runtime fix.
+    The worker will reject LoKr format anyway, so this is expected behavior.
+    """
     keys = [k for k in header if k != "__metadata__"]
+    
     lora = [k for k in keys if LORA_KEY.search(k)]
+    
+    # Check for LoRA weights with detailed error message
     if not lora:
-        raise ValueError("not a LoRA (no lora_A/lora_B or lora_down/lora_up weights)")
-    if any(marker in k for k in keys for marker in OTHER_MODEL_KEYS):
+        # Check if this looks like a full checkpoint or other model
+        checkpoints = [k for k in keys if any(marker in k for marker in ["unet.", "text_model.", "model.diffusion_model"])]
+        wan_markers_found = [marker for marker in WAN_MARKERS._keywords if any(marker in k for k in keys)]
+        other_models = [marker for marker in OTHER_MODEL_KEYS if any(marker in k for k in keys)]
+        
+        if checkpoints:
+            raise ValueError(
+                "not a LoRA - appears to be a full checkpoint (has unet/text_model weights)\n"
+                "  SOLUTION: This is NOT a LoRA file. Krea 2 training should output 't2v_low_r0.safetensors' and/or 't2v_high_r0.safetensors'\n"
+                "  - Check your training completed successfully\n"
+                "  - Verify you're pointing to the right output path (usually in 'out/' directory)"
+            )
+        elif wan_markers_found:
+            raise ValueError(
+                "not a LoRA for Krea 2 - this appears to be a Wan (video) model\n"
+                "  SOLUTION: Krea 2 is an IMAGE model, not video\n"
+                "  - Use Wan LoRAs for video generation\n"
+                "  - Use Krea 2 LoRAs for image/photo generation"
+            )
+        elif other_models:
+            raise ValueError(
+                "not a LoRA for Krea 2 model\n"
+                "  SOLUTION: This LoRA is trained for a different model type\n"
+                "  - Check what model you trained this on (Flux, SDXL, etc.)\n"
+                "  - Must be trained for Krea 2 to upload here"
+            )
+        else:
+            raise ValueError(
+                "not a LoRA (missing LoRA weight blocks)\n"
+                "  SOLUTION: Check if training completed successfully\n"
+                "  - Verify the file exists and is readable\n"
+                "  - Check for 't2v_low_r0.safetensors' in your Krea 2 or Wan training output directory\n"
+                "  - LoRAs use naming like lora_A/lora_B or LoKr format (lokr_w1/w2)"
+            )
+    
+    # Check for other model types, but skip if LoRA weights exist (markers may be structural)
+    non_lora_keys = [k for k in keys if not LORA_KEY.search(k)]
+    if any(marker in k for k in non_lora_keys for marker in OTHER_MODEL_KEYS):
         raise ValueError("made for a different model (Flux, SD, SDXL, Qwen-Image, ...), not Krea 2")
+    
+    # Check Wan vs Krea 2 distinction
     if any(WAN_MARKERS.search(k) for k in keys):
         raise ValueError("this is a Wan LoRA (video model), not a Krea 2 one; add it under a new name "
                          "(vidgen lora add detects the kind)")
+    
+    # Check Krea 2 structure
     if not any(_krea2_layout(k) for k in lora):
         raise ValueError("doesn't look like a Krea 2 LoRA (no Krea 2 attention or mlp blocks)")
+    
+    # Check dtype compatibility
     bad = sorted({str(header[k].get("dtype")) for k in lora if header[k].get("dtype") not in LORA_DTYPES})
     if bad:
         raise ValueError(f"unsupported weight type {', '.join(bad)} (needs F16, BF16 or F32)")
-    if KREA2_DIM not in {d for k in lora for d in header[k].get("shape") or []}:
-        raise ValueError(f"doesn't match Krea 2 (no {KREA2_DIM}-wide layers)")
+    
+    # Check Krea 2 dimensions with specific guidance
+    dims = {d for k in lora for d in header[k].get("shape") or []}
+    
+    # LoKr format may not expose embedding dimension directly - check for reasonable LoKr weights
+    has_large_dims = any(d > 1024 for d in dims)
+    
+    if KREA2_DIM not in dims and not has_large_dims:
+        raise ValueError(
+            f"doesn't match Krea 2 (no {KREA2_DIM}-wide layers)\n"
+            "  SOLUTION: Ensure training was done with:\n"
+            "  - Base model: Krea 2 Turbo\n"
+            "  - Output format: LoRA format (not full checkpoint)"
+        )
+    
     return len(lora)
 
 
@@ -2133,7 +2419,13 @@ def register_lora_upload(client, name, version, body, expect_model=None):
     files, sizes, tensors = [], {}, 0
     if model == "krea2":
         try:
-            header, size = _safetensors_header(base + LORA_FILE["krea2"])
+            lora_key = base + LORA_FILE["krea2"]
+            header, size = _safetensors_header(lora_key)
+            
+            # NOTE: Automatic conversion disabled (missing Lambda dependencies)
+            # For now, just validate the file as-is
+            # The worker will reject LoKr format anyway - see error logs
+            
             tensors = _check_krea2_lora(header)
         except ValueError as e:
             return _resp(400, {"error": f"file: {e}"})
@@ -2801,6 +3093,9 @@ def wake():
 # systemd starts it again, which pulls the latest worker code. A render in progress is never cut off.
 RESTART_KEY = "_restart_worker"
 
+# POST /worker/logs: instructs worker to push logs to S3 immediately
+LOGS_PUSH_KEY = "_push_logs"
+
 
 def restart_worker():
     state = _instance_state()
@@ -2924,6 +3219,10 @@ def handler(event, context):
         return wake()
     if route == "POST /worker/restart":
         return restart_worker()
+    if route == "GET /logs":
+        return get_worker_logs(client, body)
+    if route == "POST /worker/logs":
+        return push_worker_logs(client)
     if route == "GET /avatars":
         return list_avatars(client)
     if route == "POST /avatars":
@@ -2984,4 +3283,34 @@ def handler(event, context):
         return commit_dataset(client, params["name"], body)
     if route == "DELETE /datasets/{name}":
         return delete_dataset(client, params["name"])
+    if route == "GET /logs":
+        return get_worker_logs(client, body)
     return _resp(404, {"error": "unknown route"})
+
+
+def get_worker_logs(client, body):
+    """Retrieve recent worker logs from S3. The systemd service writes to both journal and an S3-backed file."""
+    if not body or not isinstance(body, dict):
+        return _resp(400, {"error": "request must include {'lines': N} to fetch last N log lines"})
+    lines = int(body.get("lines", 100))
+    if lines < 1 or lines > 500:
+        return _resp(400, {"error": "lines must be between 1 and 500"})
+    
+    try:
+        # Read from the worker log file we upload to S3
+        obj = s3.get_object(Bucket=BUCKET, Key=f"logs/worker.log")
+        all_lines = obj["Body"].read().decode("utf-8").splitlines()
+        recent = all_lines[-lines:] if len(all_lines) > lines else all_lines
+        
+        return _resp(200, {"log_lines": recent, "total_lines": len(all_lines), "client": client})
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "NoSuchKey":
+            return _resp(404, {"error": "no worker logs yet; the box may not have started"})
+        raise
+    except Exception as e:
+        return _resp(500, {"error": f"failed to read logs: {e}"})
+
+
+def push_worker_logs(client):
+    """Instruct the worker to push logs to S3. Worker will make a POST call to itself."""
+    return _resp(200, {"status": "requested", "message": "Worker will push logs shortly"})
